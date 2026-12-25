@@ -396,7 +396,9 @@ func shellQuote(_ text: String) -> String {
 enum TerminalTask: Equatable, Sendable {
     /// Claude in the probe folder: confirm the trust prompt.
     case claudeTrust
-    /// Claude in the probe folder: trust (if asked) and /login.
+    /// Claude in the probe folder: finish the first-run setup (theme choice and the rest).
+    case claudeSetup
+    /// `claude auth login --claudeai` for the profile (browser sign-in to the subscription).
     case claudeLogin
     /// `codex login`.
     case codexLogin
@@ -410,11 +412,16 @@ func terminalInstructions(_ task: TerminalTask) -> [String] {
                   "AI Limits: Claude Code спросит, доверяете ли вы этой папке. Стрелками выберите «Yes, I trust this folder» и нажмите Enter."),
                 L("Then type /exit and close this window. AI Limits never types here.",
                   "Потом введите /exit и закройте это окно. AI Limits сам здесь ничего не вводит.")]
+    case .claudeSetup:
+        return [L("AI Limits: Claude Code will show its first-run setup. Use the arrow keys to pick a theme, press Enter and finish the remaining screens. If it asks whether you trust this folder, pick \"Yes, I trust this folder\".",
+                  "AI Limits: Claude Code покажет первичную настройку. Стрелками выберите тему, нажмите Enter и пройдите остальные экраны. Если спросит, доверяете ли вы этой папке, выберите «Yes, I trust this folder»."),
+                L("Then type /exit and close this window. AI Limits re-checks by itself and never types here.",
+                  "Потом введите /exit и закройте это окно. AI Limits перепроверит сам и здесь ничего не вводит.")]
     case .claudeLogin:
-        return [L("AI Limits: if Claude Code asks whether you trust this folder, pick \"Yes, I trust this folder\" with the arrow keys and press Enter.",
-                  "AI Limits: если Claude Code спросит, доверяете ли вы этой папке, стрелками выберите «Yes, I trust this folder» и нажмите Enter."),
-                L("Then type /login, sign in with your Claude subscription, type /exit and close this window.",
-                  "Потом введите /login, войдите в подписку Claude, введите /exit и закройте это окно.")]
+        return [L("AI Limits: a browser page opens. Sign in to the Claude subscription of this account; an expired login can still show its email in Claude Code, so this sign-in is needed anyway.",
+                  "AI Limits: откроется страница в браузере. Войдите в подписку Claude этого аккаунта; истёкший вход может всё ещё показывать почту в Claude Code, поэтому войти всё равно нужно."),
+                L("When it says you are signed in, close this window. AI Limits re-checks by itself.",
+                  "Когда вход завершится, закройте это окно. AI Limits перепроверит сам.")]
     case .codexLogin:
         return [L("AI Limits: sign in with your ChatGPT account in the browser page that opens.",
                   "AI Limits: войдите в аккаунт ChatGPT на открывшейся странице браузера."),
@@ -435,7 +442,7 @@ func terminalScript(task: TerminalTask, cli: String, directory: String?, probeFo
     let cliFolder = (cli as NSString).deletingLastPathComponent
     lines.append("export PATH=\(shellQuote(cliFolder)):\"$PATH\"")
     switch task {
-    case .claudeTrust, .claudeLogin:
+    case .claudeTrust, .claudeSetup, .claudeLogin:
         lines.append("cd \(shellQuote(probeFolder)) || exit 1")
         lines.append("unset -m 'CLAUDE*' 'ANTHROPIC*'")
         if let directory { lines.append("export CLAUDE_CONFIG_DIR=\(shellQuote(directory))") }
@@ -448,7 +455,13 @@ func terminalScript(task: TerminalTask, cli: String, directory: String?, probeFo
         }
     }
     lines.append("printf '%s\\n' " + terminalInstructions(task).map(shellQuote).joined(separator: " ") + " ''")
-    lines.append("exec \(shellQuote(cli))" + (task == .codexLogin ? " login" : ""))
+    let arguments: String
+    switch task {
+    case .claudeTrust, .claudeSetup: arguments = ""
+    case .claudeLogin: arguments = " auth login --claudeai"
+    case .codexLogin: arguments = " login"
+    }
+    lines.append("exec \(shellQuote(cli))" + arguments)
     return lines.joined(separator: "\n") + "\n"
 }
 
@@ -467,12 +480,12 @@ func shellPath(_ path: String, home: URL) -> String {
 func terminalCommand(task: TerminalTask, directory: String?, probeFolder: String, home: URL,
                      defaultCodexHome: String? = inheritedCodexHome()) -> String {
     switch task {
-    case .claudeTrust, .claudeLogin:
+    case .claudeTrust, .claudeSetup, .claudeLogin:
         // An exported API key would make claude sign in with it instead of the subscription.
         let clean = "env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN"
         let command = directory.map { "CLAUDE_CONFIG_DIR=\(shellPath($0, home: home)) \(clean) claude" }
             ?? "\(clean) -u CLAUDE_CONFIG_DIR claude"
-        return "cd \(shellPath(probeFolder, home: home)) && " + command
+        return "cd \(shellPath(probeFolder, home: home)) && " + command + (task == .claudeLogin ? " auth login --claudeai" : "")
     case .codexLogin:
         if let codexHome = directory ?? defaultCodexHome { return "CODEX_HOME=\(shellPath(codexHome, home: home)) codex login" }
         return "env -u CODEX_HOME codex login"

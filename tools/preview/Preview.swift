@@ -25,6 +25,16 @@ import SwiftUI
                 models: [ModelQuota(id: "f", title: "Fable", quota: q(38, "2026-11-15T22:34:00Z"))], billingAnchor: "2026-10-12")
         ]
         let dir = CommandLine.arguments[1]
+        var prior = rows[1]
+        prior.failure = .usageUnavailable
+        let unknown = AccountRow(id: "claude-2", name: "Claude 2", kind: .claude, usage: nil, failure: .usageUnavailable)
+        for language in [Language.en, .ru] {
+            try withLanguage(language) {
+                try render(LimitsSummary(accounts: [prior, unknown], now: now, size: .panel, onFix: { _ in })
+                    .padding(18).frame(width: 380), dir + "/quota-status-\(language.rawValue).png")
+            }
+        }
+        if CommandLine.arguments.contains("--quota-status") { return }
         try render(LimitsSummary(accounts: rows, now: now, size: .medium).padding(12).frame(width: 344, height: 164), dir + "/medium.png")
         try render(LimitsSummary(accounts: rows, now: now, size: .large).padding(18).frame(width: 338, height: 354), dir + "/large.png")
         try render(LimitsSummary(accounts: rows, now: now, size: .panel).padding(18).frame(width: 380), dir + "/panel.png")

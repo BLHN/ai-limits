@@ -263,7 +263,7 @@ struct LimitsSummary: View {
 
     /// Secondary fact about an account: a delayed measurement outranks the payment date.
     @ViewBuilder private func accountNote(_ account: AccountRow, short: Bool) -> some View {
-        if isStale(account) {
+        if isStale(account) || (size == .panel && account.failure != nil && account.usage != nil) {
             Text(ageLabel(account.usage, now: now)).foregroundStyle(Palette.amber)
                 .help(L("Time since the last measurement", "Время с последнего измерения"))
         } else if let payment = paymentLabel(anchor: account.billingAnchor, now: now, short: short) {
@@ -488,7 +488,7 @@ struct LimitsSummary: View {
                         } else {
                             Text(L("No limits reported", "Сервис не передал лимиты")).font(.system(size: 11)).foregroundStyle(Palette.muted)
                         }
-                    } else if let failure = account.failure, isStale(account) {
+                    } else if let failure = account.failure, roomy || isStale(account) {
                         // Old numbers stay; a muted amber line says why they are not updating.
                         failureLine(failure, account: account)
                     }
@@ -536,9 +536,10 @@ struct LimitsSummary: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 hint.onTapGesture { onFix(account.id) }
                 Spacer(minLength: 0)
-                Button(L("Fix", "Исправить")) { onFix(account.id) }
+                Button(failure == .usageUnavailable ? L("Details", "Подробнее") : L("Fix", "Исправить")) { onFix(account.id) }
                     .buttonStyle(LinkButtonStyle())
-                    .accessibilityLabel(L("Fix \(account.name)", "Исправить: \(account.name)"))
+                    .fixedSize()
+                    .accessibilityLabel(failure == .usageUnavailable ? L("Details: \(account.name)", "Подробнее: \(account.name)") : L("Fix \(account.name)", "Исправить: \(account.name)"))
             }
             .help(fetchHintDetail(failure, kind: account.kind))
         } else {

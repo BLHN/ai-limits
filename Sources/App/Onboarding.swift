@@ -70,6 +70,7 @@ func connectedSummary(_ usage: Usage) -> String {
 func terminalTask(for failure: FetchFailure, kind: AccountKind) -> TerminalTask? {
     switch (failure, kind) {
     case (.probeNotTrusted, .claude): return .claudeTrust
+    case (.setupRequired, .claude): return .claudeSetup
     case (.notLoggedIn, .claude): return .claudeLogin
     case (.notLoggedIn, .codex): return .codexLogin
     default: return nil
@@ -1115,6 +1116,7 @@ func failureTitle(_ failure: FetchFailure, kind: AccountKind) -> String {
         return kind == .claude ? L("Claude Code is not installed", "Claude Code не установлен")
                                : L("Codex CLI is not installed", "Codex CLI не установлен")
     case .probeNotTrusted: return L("Claude needs your OK once", "Claude ждёт вашего разрешения")
+    case .setupRequired, .usageUnavailable: return fetchHint(failure, kind: kind)
     case .notLoggedIn: return L("Not signed in", "Вход не выполнен")
     case .failed: return L("Check failed", "Проверка не удалась")
     }
@@ -1131,10 +1133,11 @@ func failureExplanation(_ failure: FetchFailure, kind: AccountKind) -> String {
     case .probeNotTrusted:
         return L("Claude Code asks once whether to trust the folder AI\u{00A0}Limits checks from. AI\u{00A0}Limits never answers for you: open Terminal, pick \"Yes, I trust this folder\" with the arrow keys and press Enter.",
                  "Claude Code один раз спрашивает, доверять ли папке, из которой проверяет AI\u{00A0}Limits. Сам AI\u{00A0}Limits не отвечает: откройте Терминал, стрелками выберите «Yes, I trust this folder» и нажмите Enter.")
+    case .setupRequired, .usageUnavailable: return fetchHintDetail(failure, kind: kind)
     case .notLoggedIn:
         return kind == .claude
-            ? L("Open Terminal and type /login to sign in. Already signed in? Then this plan has no usage limits to show.",
-                "Откройте Терминал и введите /login, чтобы войти. Вход уже выполнен? Значит, у этого тарифа нет лимитов, которые можно показать.")
+            ? L("Claude sign-in expired or missing. Open Terminal: it starts the sign-in for this profile in your browser.",
+                "Вход в Claude истёк или не выполнен. Откройте Терминал: он запустит вход для этого профиля в браузере.")
             : L("Open Terminal to sign in with your ChatGPT account. An API-key login has no plan limits to show.",
                 "Откройте Терминал и войдите через аккаунт ChatGPT. При входе по API-ключу лимитов тарифа нет.")
     case .failed:
@@ -1163,7 +1166,7 @@ struct FixBlock: View {
                         .buttonStyle(FilledButtonStyle())
                     Button(L("I installed it, check again", "Установил, проверить")) { model.checkAgain(draft) }
                         .buttonStyle(OutlineButtonStyle())
-                case .probeNotTrusted, .notLoggedIn:
+                case .probeNotTrusted, .setupRequired, .notLoggedIn:
                     if let task {
                         Button { model.openTerminal(task, for: draft) } label: {
                             Label(L("Open Terminal", "Открыть Терминал"), systemImage: "terminal")
@@ -1172,6 +1175,9 @@ struct FixBlock: View {
                     }
                     Button(L("Check again", "Проверить снова")) { model.checkAgain(draft) }
                         .buttonStyle(OutlineButtonStyle())
+                case .usageUnavailable:
+                    Button(L("Check again", "Проверить снова")) { model.checkAgain(draft) }
+                        .buttonStyle(FilledButtonStyle())
                 case .failed:
                     Button(L("Check again", "Проверить снова")) { model.checkAgain(draft) }
                         .buttonStyle(FilledButtonStyle())
@@ -1374,11 +1380,8 @@ struct FinishStep: View {
             Text(model.drafts.isEmpty
                  ? L("You can add them any time from the menu bar icon. A few optional extras:",
                      "Их можно добавить в любой момент из значка в строке меню. Несколько необязательных настроек:")
-                 : allConnected
-                    ? L("\(connected) of \(model.drafts.count) accounts connected. A few optional extras:",
-                        "Подключено \(connected) из \(model.drafts.count). Несколько необязательных настроек:")
-                    : L("\(connected) of \(model.drafts.count) connected; the rest can be fixed later from Accounts. A few optional extras:",
-                        "Подключено \(connected) из \(model.drafts.count); остальные можно исправить позже в «Аккаунтах». Несколько необязательных настроек:"))
+                 : L("Limits received for \(connected) of \(model.drafts.count) accounts. A few optional extras:",
+                     "Получены лимиты для \(connected) из \(model.drafts.count) аккаунтов. Несколько необязательных настроек:"))
                 .font(.system(size: 12)).foregroundStyle(Palette.muted)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 4)

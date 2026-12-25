@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Renders the widget and popover views with fixture data into PNGs, without running the app.
-# Usage: tools/preview/render.sh [out_dir]    (default: tools/preview/out)
+# Usage: tools/preview/render.sh [out_dir [--quota-status]]    (default: tools/preview/out)
 set -euo pipefail
 tool_dir="${0:A:h}"
 repo_dir="${tool_dir:h:h}"
@@ -20,6 +20,6 @@ sources=(${sources:#*/AILimits.swift})
 xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 \
   -module-cache-path "$out_dir/.module-cache" \
   "$tool_dir/Preview.swift" "${sources[@]}" -o "$out_dir/.preview"
-"$out_dir/.preview" "$out_dir"
+"$out_dir/.preview" "$out_dir" "${@:2}"
 rm -f "$out_dir/.preview"
 print "Rendered: $out_dir"

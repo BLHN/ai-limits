@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1 - Claude sign-in and honest check errors
+
+- Signing in to Claude from the app opens the browser sign-in (`claude auth login --claudeai`) for the right login folder instead of asking you to type `/login`.
+- When `/usage` shows no percentages, the app asks `claude auth status --json` once and tells an expired login ("Sign in to Claude again") from missing data ("No fresh quota data"). Only the signed-in flag and the login type are read.
+- Claude Code's first-run setup (theme choice) is recognized: "Finish Claude Code setup" with a Terminal session for it.
+- Percentages that Claude Code marks as "last-known usage" are no longer taken as fresh.
+- After a restart the last published numbers are reused only when `accounts.json` has not changed since.
+
 ## 1.5.0 - login emails, 8 accounts
 
 - Plan and login email under each account name in the popover, the floating panel and the setup window (Claude: `.claude.json`; Codex: `account/read` in the existing app-server session). Kept in memory only, never written, logged or sent; the widget is unchanged.

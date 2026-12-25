@@ -66,6 +66,18 @@ func remainingSummary(_ accounts: [AccountRow], hideEmails: Bool = false) -> Str
     return ([L("AI Limits — remaining", "AI Limits — остаток")] + lines).joined(separator: "\n")
 }
 
+private func readForSeeding<T>(modified: () -> Date?, load: () -> T) -> (T, Date?) {
+    let before = modified()
+    let value = load()
+    let after = modified()
+    return (value, before == after ? after : nil)
+}
+
+private func compatibleSeed(_ row: AccountRow, slots: [AccountSlot], modified: Date?) -> Bool {
+    guard let modified, let measured = parsedDate(row.usage?.updatedAt), measured > modified else { return false }
+    return slots.contains { $0.id == row.id && $0.kind == row.kind }
+}
+
 @MainActor @Observable final class QuotaStore {
     private(set) var usages: [String: Usage] = [:]
     private(set) var models: [String: [ModelQuota]] = [:]
@@ -109,13 +121,14 @@ func remainingSummary(_ accounts: [AccountRow], hideEmails: Bool = false) -> Str
     /// A reload was asked for while one was running: run one more after it, so a save is never lost.
     @ObservationIgnored private var configurationReloadPending = false
     @ObservationIgnored private var configurationLoadedAt = Date.distantPast
-    /// Rows shown before the configuration is known: the last published ones.
-    @ObservationIgnored private let seedSlots: [AccountSlot]
+    /// Delay reuse until current slots and the configuration timestamp are known.
+    @ObservationIgnored private var seedRows = PublishedSnapshot.loadPublished(from: hostSnapshotURL) ?? []
+    private var liveSuccesses: Set<String> = []
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var lastWidgetReload = Date.distantPast
     @ObservationIgnored private var pendingWidgetReload = false
 
-    private var slots: [AccountSlot] { configuration?.slots ?? seedSlots }
+    private var slots: [AccountSlot] { configuration?.slots ?? placeholderSlots }
 
     var extras: [String: AccountExtras] {
         var result: [String: AccountExtras] = [:]
@@ -140,14 +153,6 @@ func remainingSummary(_ accounts: [AccountRow], hideEmails: Bool = false) -> Str
     var configurationWarning: String? { configuration?.warning }
 
     init() {
-        // Seed from the last published file so the panel is not empty before the first fetch.
-        let published = PublishedSnapshot.loadPublished(from: hostSnapshotURL)
-        seedSlots = published?.map { AccountSlot(id: $0.id, kind: $0.kind, name: $0.name) } ?? placeholderSlots
-        for row in published ?? [] {
-            if let usage = row.usage { usages[row.id] = usage }
-            models[row.id] = row.models
-            if row.kind == .claude, let anchor = row.billingAnchor { claudeProfiles[row.id] = ClaudeProfile(anchor: anchor) }
-        }
         billingDate = billingModificationDate()
         accountsDate = accountsModificationDate()
         Task {
@@ -192,7 +197,9 @@ func remainingSummary(_ accounts: [AccountRow], hideEmails: Bool = false) -> Str
         configurationLoading = true
         configurationReloadPending = false
         Task {
-            let loaded = await Task.detached(priority: .utility) { loadAccountsConfiguration() }.value
+            let (loaded, seedDate) = await Task.detached(priority: .utility) {
+                readForSeeding(modified: { accountsModificationDate() }, load: { loadAccountsConfiguration() })
+            }.value
             configurationLoading = false
             configurationLoadedAt = Date()
             // A newer request arrived while this load ran: its result may predate the file, so load again.
@@ -200,19 +207,27 @@ func remainingSummary(_ accounts: [AccountRow], hideEmails: Bool = false) -> Str
                 reloadConfiguration()
                 return
             }
-            apply(loaded)
+            apply(loaded, seedDate: seedDate)
         }
     }
 
-    private func apply(_ loaded: AccountsConfiguration) {
+    private func apply(_ loaded: AccountsConfiguration, seedDate: Date?) {
         let previous = configuration
         guard loaded != previous else { return }
         configuration = loaded
+        if previous == nil {
+            for row in seedRows where loaded.fromFile && loaded.warning == nil && compatibleSeed(row, slots: loaded.slots, modified: seedDate) {
+                usages[row.id] = row.usage
+                models[row.id] = row.models
+                if row.kind == .claude, let anchor = row.billingAnchor { claudeProfiles[row.id] = ClaudeProfile(anchor: anchor) }
+            }
+            seedRows.removeAll()
+        }
         queued.formIntersection(loaded.ids)
         // An account whose type or folder changed is another login: drop its old numbers.
-        for account in loaded.accounts {
-            if let old = previous?.accounts.first(where: { $0.id == account.id }),
-               old.kind != account.kind || old.directory != account.directory {
+        for account in previous?.accounts ?? [] {
+            if !loaded.accounts.contains(where: { $0.sameFolder(as: account) }) {
+                liveSuccesses.remove(account.id)
                 usages[account.id] = nil
                 models[account.id] = nil
                 claudeProfiles[account.id] = nil
@@ -314,6 +329,7 @@ func remainingSummary(_ accounts: [AccountRow], hideEmails: Bool = false) -> Str
             }
             switch result {
             case .success(let reading):
+                liveSuccesses.insert(id)
                 usages[id] = reading.usage
                 codexMeta[id] = reading.meta
                 // A failed account/read keeps the last known login rather than blanking it.
@@ -357,6 +373,7 @@ func remainingSummary(_ accounts: [AccountRow], hideEmails: Bool = false) -> Str
                 claudeProfiles[account.id] = mergedClaudeProfile(previous: claudeProfiles[account.id], read: profile)
                 switch result {
                 case .success(let reading):
+                    liveSuccesses.insert(account.id)
                     usages[account.id] = reading.usage
                     models[account.id] = reading.models
                     lastErrors[account.id] = nil
@@ -395,7 +412,7 @@ extension QuotaStore {
         }
         let id = draft.id
         let failure = lastErrors[id]
-        let usage = usages[id]
+        let usage = liveSuccesses.contains(id) && failure == nil ? usages[id] : nil
         // No result of any kind yet: the first check is due now.
         let checking = inFlight.contains(id) || queued.contains(id) || (failure == nil && usage == nil)
         // Claude checks run one at a time: a card not yet started waits for the running chain.
@@ -1075,7 +1092,9 @@ private func runIdentitySelfTest() throws {
                        extras: ["claude-2": AccountExtras(email: "alex@example.com", dedicated: true)])[0].dedicated, 429)
     try expect(sameLoginTitle("Claude 1", "Claude 2") == "Claude 1 and Claude 2 are the same login"
                && withLanguage(.ru) { sameLoginTitle("Claude 1", "Claude 2") } == "Claude 1 и Claude 2 — один и тот же вход"
-               && sameLoginHint("Claude 2", kind: .claude).contains("/login")
+               && sameLoginHint("Claude 2", kind: .claude).contains("Open Terminal starts the sign-in")
+               && !sameLoginHint("Claude 2", kind: .claude).contains("/login")
+               && withLanguage(.ru) { sameLoginHint("Claude 2", kind: .claude) }.contains("«Открыть Терминал» запустит вход")
                && withLanguage(.ru) { sameLoginHint("Codex 2", kind: .codex) }.contains("codex login"), 411)
 
     // Eight accounts, two Codex logins with different homes; a second default-home Codex is refused.
@@ -1134,10 +1153,6 @@ private func runIdentitySelfTest() throws {
                && !oldLogin.sameFolder(as: AccountConfig(id: "claude-2", kind: .claude, name: "Claude 2", directory: "/Users/tester/.claude-b"))
                && !oldLogin.sameFolder(as: AccountConfig(id: "claude-2", kind: .codex, name: "Claude 2", directory: "/Users/tester/.claude-a"))
                && !oldLogin.sameFolder(as: AccountConfig(id: "claude-3", kind: .claude, name: "Claude 2", directory: "/Users/tester/.claude-a")), 422)
-    // A /usage read without limits is "not signed in" only after a timely repaint; else a plain failure.
-    try expect(claudeMissingUsageReason(repaintBytes: 4_000, readSeconds: 5.2) == .notLoggedIn
-               && claudeMissingUsageReason(repaintBytes: 0, readSeconds: 5) == .failed
-               && claudeMissingUsageReason(repaintBytes: 4_000, readSeconds: 600) == .failed, 425)
     // Height cap per screen: a 900 pt laptop screen caps at 840 pt, a 1440 pt display at 1380 pt.
     try expect(cappedHeight(visibleHeight: 900) == 840 && cappedHeight(visibleHeight: 1440) == 1380
                && cappedHeight(visibleHeight: 300) == 320 && cappedHeight(visibleHeight: nil) == 740, 426)
@@ -1239,10 +1254,20 @@ private func runOnboardingSelfTest() throws {
     let login = terminalScript(task: .claudeLogin, cli: "/opt/c/claude", directory: nil, probeFolder: probe, home: home)
     let codex = terminalScript(task: .codexLogin, cli: "/opt/c/codex", directory: "/Users/x/codex home", probeFolder: probe, home: home,
                                defaultCodexHome: "/elsewhere")
-    try expect(!login.contains("CLAUDE_CONFIG_DIR=") && login.hasSuffix("exec '/opt/c/claude'\n")
-               && withLanguage(.ru) { terminalScript(task: .claudeLogin, cli: "/opt/c/claude", directory: nil, probeFolder: probe, home: home) }.contains("/login")
+    try expect(!login.contains("CLAUDE_CONFIG_DIR=") && login.hasSuffix("exec '/opt/c/claude' auth login --claudeai\n")
+               && login.contains("\nunset -m 'CLAUDE*' 'ANTHROPIC*'\n") && !login.contains("/login") && !login.contains("--email")
+               && withLanguage(.ru) { terminalScript(task: .claudeLogin, cli: "/opt/c/claude", directory: nil, probeFolder: probe, home: home) }.contains("подписку Claude")
                && codex.contains("export CODEX_HOME='/Users/x/codex home'") && codex.hasSuffix("exec '/opt/c/codex' login\n")
                && !codex.contains("unset -m") && codex.contains("cd '\(home.path)' || exit 1"), 356)
+    // A named Claude profile: the login script sets its folder, after removing CLAUDE*/ANTHROPIC*,
+    // and starts the browser sign-in; the trust script still starts the bare interactive CLI.
+    let namedLogin = terminalScript(task: .claudeLogin, cli: cli, directory: "/Users/x/.claude-o'brien", probeFolder: probe, home: home)
+    let namedLines = namedLogin.split(separator: "\n").map(String.init)
+    try expect(namedLines.last == "exec '/Users/x/My Tools/it'\\''s/claude' auth login --claudeai"
+               && namedLines.contains("cd '/Users/x/Library/Application Support/AILimits/ClaudeProbe' || exit 1")
+               && (namedLines.firstIndex(of: "unset -m 'CLAUDE*' 'ANTHROPIC*'") ?? .max)
+                  < (namedLines.firstIndex(of: "export CLAUDE_CONFIG_DIR='/Users/x/.claude-o'\\''brien'") ?? -1)
+               && !namedLogin.contains("--email") && !trust.contains("auth login"), 4301)
     // The default Codex login never follows a CODEX_HOME from the user's shell profile; it gets
     // exactly what the app's own check inherits.
     let defaultCodex = terminalScript(task: .codexLogin, cli: "/opt/c/codex", directory: nil, probeFolder: probe, home: home,
@@ -1275,7 +1300,10 @@ private func runOnboardingSelfTest() throws {
                                probeFolder: "/Users/you/Library/Application Support/AILimits/ClaudeProbe", home: fakeHome, defaultCodexHome: nil)
                == "cd ~/'Library/Application Support/AILimits/ClaudeProbe' && CLAUDE_CONFIG_DIR=~/'.claude-work' env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN claude"
                && terminalCommand(task: .claudeLogin, directory: nil, probeFolder: "/tmp/p q", home: fakeHome, defaultCodexHome: nil)
-                  == "cd '/tmp/p q' && env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CONFIG_DIR claude"
+                  == "cd '/tmp/p q' && env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CONFIG_DIR claude auth login --claudeai"
+               && terminalCommand(task: .claudeLogin, directory: "/Users/you/.claude-work",
+                                  probeFolder: "/Users/you/Library/Application Support/AILimits/ClaudeProbe", home: fakeHome, defaultCodexHome: nil)
+                  == "cd ~/'Library/Application Support/AILimits/ClaudeProbe' && CLAUDE_CONFIG_DIR=~/'.claude-work' env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN claude auth login --claudeai"
                && terminalCommand(task: .codexLogin, directory: nil, probeFolder: "/tmp", home: fakeHome, defaultCodexHome: nil) == "env -u CODEX_HOME codex login"
                && terminalCommand(task: .codexLogin, directory: nil, probeFolder: "/tmp", home: fakeHome, defaultCodexHome: "/Users/you/.codex")
                   == "CODEX_HOME=~/'.codex' codex login"
@@ -1317,6 +1345,26 @@ private func runOnboardingSelfTest() throws {
                && terminalTask(for: .probeNotTrusted, kind: .claude) == .claudeTrust && terminalTask(for: .notLoggedIn, kind: .claude) == .claudeLogin
                && terminalTask(for: .notLoggedIn, kind: .codex) == .codexLogin && terminalTask(for: .cliNotFound, kind: .claude) == nil
                && terminalTask(for: .failed, kind: .codex) == nil, 364)
+    // First-run setup: the same bare interactive CLI as the trust session, with its own lines.
+    let setupNamed = withLanguage(.en) {
+        terminalScript(task: .claudeSetup, cli: "/opt/c/claude", directory: "/Users/x/.claude-work", probeFolder: probe, home: home)
+    }
+    let setupDefault = withLanguage(.ru) {
+        terminalScript(task: .claudeSetup, cli: "/opt/c/claude", directory: nil, probeFolder: probe, home: home)
+    }
+    try expect(terminalTask(for: .setupRequired, kind: .claude) == .claudeSetup
+               && terminalTask(for: .setupRequired, kind: .codex) == nil
+               && setupNamed.hasSuffix("\nexec '/opt/c/claude'\n") && setupDefault.hasSuffix("\nexec '/opt/c/claude'\n")
+               && setupNamed.contains("\nexport CLAUDE_CONFIG_DIR='/Users/x/.claude-work'\n")
+               && !setupDefault.contains("CLAUDE_CONFIG_DIR=")
+               && setupNamed.contains("\nunset -m 'CLAUDE*' 'ANTHROPIC*'\n") && setupDefault.contains("\nunset -m 'CLAUDE*' 'ANTHROPIC*'\n")
+               && setupNamed.contains("cd '/Users/x/Library/Application Support/AILimits/ClaudeProbe' || exit 1")
+               && setupNamed.contains("pick a theme") && setupDefault.contains("выберите тему")
+               && !setupNamed.contains(" | ") && !setupNamed.contains("<<")
+               && terminalCommand(task: .claudeSetup, directory: nil, probeFolder: probe, home: home)
+                   == terminalCommand(task: .claudeTrust, directory: nil, probeFolder: probe, home: home)
+               && terminalCommand(task: .claudeSetup, directory: "/Users/x/.claude-work", probeFolder: probe, home: home)
+                   == terminalCommand(task: .claudeTrust, directory: "/Users/x/.claude-work", probeFolder: probe, home: home), 366)
 }
 
 /// Fetch errors carry a typed reason; the UI maps it to fixed hints in both languages.
@@ -1325,6 +1373,122 @@ private func runFetchFailureSelfTest() throws {
     func reason(_ body: () throws -> Void) -> FetchFailure? {
         do { try body(); return nil } catch { return fetchFailure(of: error) }
     }
+    func missingReason(_ text: String, seconds: TimeInterval = 5) -> FetchFailure? {
+        reason { _ = try parseClaudeUsage(text, now: now, readSeconds: seconds) }
+    }
+    let costs = "Usage\nCurrent session costs: $0.12"
+    let current = "Current session\n0% used"
+    let clear = "\u{1B}[2J\u{1B}[H"
+    let cached = "SHOWING LAST-KNOWN USAGE\n" + current
+    let login = "│ Select login method: │"
+    func afterWarmup(_ warmup: String, _ fresh: String, seconds: TimeInterval = 5) -> FetchFailure? {
+        reason { _ = try parseClaudeUsage(fresh, now: now, readSeconds: seconds, warmup: warmup) }
+    }
+    try expect(missingReason(cached) == .usageUnavailable && missingReason(cached + clear + current) == nil
+               && missingReason(current + clear + costs) == .usageUnavailable
+               && missingReason(current + "\u{1B}[HShowing last-known usage") == .usageUnavailable
+               && missingReason(current, seconds: 600) == .failed
+               && missingReason(costs + "\nContext: 72% used") == .usageUnavailable, 4251)
+    try expect(afterWarmup(login, "") == .notLoggedIn && afterWarmup(login, clear) == .failed
+               && afterWarmup(login, clear + costs) == .usageUnavailable && afterWarmup(current, "") == .failed
+               && afterWarmup(login, "", seconds: 600) == .failed && afterWarmup(login, current) == nil
+               && missingReason("Never trust this folder automatically") == .usageUnavailable
+               && missingReason("Do you tr\nust this folder?") == .probeNotTrusted, 4252)
+    try expect(missingReason(current + "\u{1B}[H\u{1B}[J" + costs) == .usageUnavailable
+               && missingReason(current + "\u{1B}[H" + costs) == nil
+               && afterWarmup(login, "\r\u{1B}[2K") == .failed
+               && afterWarmup(login + "\nOther text", "\r\u{1B}[2K") == .notLoggedIn
+               && missingReason("Why ask “Do you trust this folder?”") == .usageUnavailable
+               && missingReason("│ Do you trust the files │\n│ in this folder? │") == .probeNotTrusted, 4254)
+    // Claude Code's first-run onboarding (theme choice) instead of /usage: setup required.
+    let onboardingSpaced = "Welcome to Claude Code v2.1.332\nLet's get started.\n"
+        + "Choose the text style that looks best with your terminal\nTo change this later, run /theme\n"
+        + "Auto (match terminal)\n❯ ✔ Dark mode\nLight mode\nSyntax theme: Monokai Extended (ctrl+t to disable)"
+    let onboardingGlued = "WelcometoClaudeCodev2.1.332\nLet'sgetstarted.\n"
+        + "Choosethetextstylethatlooksbestwithyourterminal\nTochangethislater,run/theme\n"
+        + "Auto(matchterminal)\n❯✔Darkmode\nLightmode\nSyntaxtheme:MonokaiExtended(ctrl+ttodisable)"
+    let onboardingBoxed = onboardingSpaced.split(separator: "\n").map { "│ \($0) │" }.joined(separator: "\n")
+    let onboardingCursor = onboardingSpaced.replacingOccurrences(of: " ", with: "\u{1B}[1C")
+    try expect(missingReason(onboardingSpaced) == .setupRequired && missingReason(onboardingGlued) == .setupRequired
+               && missingReason(onboardingBoxed) == .setupRequired && missingReason(onboardingCursor) == .setupRequired
+               && afterWarmup(onboardingGlued, "") == .setupRequired && afterWarmup(onboardingBoxed, "\r\u{1B}[2K") == .setupRequired
+               && afterWarmup(onboardingSpaced, clear + costs) == .usageUnavailable
+               && afterWarmup(onboardingSpaced, current) == nil
+               && missingReason(onboardingSpaced + "\n" + current) == nil
+               && missingReason(costs) == .usageUnavailable
+               && missingReason("To change the theme later, run /theme") == .usageUnavailable
+               && missingReason("Why does it say “Choose the text style” and /theme?") == .usageUnavailable
+               && missingReason("Let's get started. Dark mode or light mode? Run /theme") == .usageUnavailable
+               && missingReason("Tip: Let's get started. Welcome to Claude Code. Use /theme to pick Dark mode or Light mode") == .usageUnavailable
+               && missingReason("Do you trust this folder?\n" + onboardingSpaced) == .probeNotTrusted
+               && missingReason(onboardingSpaced + "\nDo you trust the files in this folder?") == .probeNotTrusted
+               && missingReason(onboardingSpaced + "\nSelect login method:") == .notLoggedIn, 4256)
+    let realScreen = "Current session\n██ 12% used\nResets 5am (UTC)\nCurrent week (all models)\n█ 30% used\nResets Nov 10 at 4:59am (UTC)"
+    let realReading = try parseClaudeUsage(realScreen, now: now)
+    try expect(realReading.usage.primary?.usedPercent == 12 && realReading.usage.secondary?.usedPercent == 30, 4257)
+    let seed = AccountRow(id: "example", name: "Example", kind: .claude,
+                          usage: Usage(provider: "claude", updatedAt: iso8601(now), primary: nil, secondary: nil))
+    let seedSlot = AccountSlot(id: seed.id, kind: .claude, name: seed.name)
+    var fixtureDate = now.addingTimeInterval(-60)
+    let stable = readForSeeding(modified: { fixtureDate }, load: { [seedSlot] })
+    let replaced = readForSeeding(modified: { fixtureDate }, load: {
+        fixtureDate = now.addingTimeInterval(-30)
+        return [seedSlot]
+    })
+    try expect(compatibleSeed(seed, slots: stable.0, modified: stable.1)
+               && !compatibleSeed(seed, slots: replaced.0, modified: replaced.1), 4255)
+    try expect(compatibleSeed(seed, slots: [seedSlot], modified: now.addingTimeInterval(-60))
+               && !compatibleSeed(seed, slots: [seedSlot], modified: now.addingTimeInterval(60))
+               && !compatibleSeed(seed, slots: [seedSlot], modified: nil)
+               && !compatibleSeed(seed, slots: [AccountSlot(id: seed.id, kind: .codex, name: seed.name)], modified: .distantPast), 4253)
+    try expect(missingReason(costs) == .usageUnavailable
+               && missingReason("/login · Switch account\nSelect login\nmethod") == .usageUnavailable
+               && missingReason("status: Not logged in · Please run /login") == .usageUnavailable
+               && missingReason("\u{1B}[1mNot logged in · Please run /login\u{1B}[0m") == .notLoggedIn
+               && missingReason("") == .failed && missingReason("\u{1B}[2J\r ───") == .failed
+               && missingReason(costs, seconds: 600) == .failed, 425)
+    try expect(terminalTask(for: .usageUnavailable, kind: .claude) == nil
+               && withLanguage(.en) { failureExplanation(.usageUnavailable, kind: .claude) }.contains("/usage")
+               && withLanguage(.en) { failureTitle(.usageUnavailable, kind: .claude) } == "No fresh quota data"
+               && withLanguage(.ru) { failureTitle(.usageUnavailable, kind: .claude) } == "Нет свежих данных о лимитах", 4270)
+    let setupNoUsage = FetchError("Claude: first-run setup is not finished (theme choice)", reason: .setupRequired)
+    try expect(withLanguage(.en) { fetchHint(.setupRequired, kind: .claude) } == "Finish Claude Code setup"
+               && withLanguage(.ru) { fetchHint(.setupRequired, kind: .claude) } == "Завершите настройку Claude Code"
+               && withLanguage(.en) { fixHint(.setupRequired, kind: .claude) } == "Finish Claude Code setup"
+               && withLanguage(.en) { failureTitle(.setupRequired, kind: .claude) } == "Finish Claude Code setup"
+               && withLanguage(.ru) { failureTitle(.setupRequired, kind: .claude) } == "Завершите настройку Claude Code"
+               && withLanguage(.en) { fetchHintDetail(.setupRequired, kind: .claude) }.contains("/exit")
+               && withLanguage(.en) { failureExplanation(.setupRequired, kind: .claude) }.contains("never types")
+               && withLanguage(.ru) { failureExplanation(.setupRequired, kind: .claude) }.contains("выберите тему")
+               && fetchFailure(of: setupNoUsage) == .setupRequired, 4273)
+    // `claude auth status --json`: only loggedIn and authMethod are read; email and org never come back.
+    func authState(_ json: String) -> ClaudeAuthState { claudeAuthState(fromStatusOutput: Data(json.utf8)) }
+    let signedOutStatus = #"{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"}"#
+    let signedInStatus = #"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"me@example.com","orgName":"Example Org"}"#
+    let signedIn = authState(signedInStatus)
+    try expect(authState(signedOutStatus) == .signedOut
+               && signedIn == .signedIn(method: "claude.ai")
+               && !String(describing: signedIn).contains("example") && !String(describing: signedIn).contains("Example")
+               && authState(#"{"loggedIn":true,"authMethod":"api_key","email":"me@example.com"}"#) == .signedIn(method: "api_key")
+               && authState("{\n  \"loggedIn\"  :\n\ttrue ,\n  \"authMethod\" : \"oauth_token\"\n}") == .signedIn(method: "oauth_token")
+               && authState("{\n  \"loggedIn\" :  false\n}") == .signedOut
+               && authState("not json") == .unknown && authState("") == .unknown
+               && authState(#"{"loggedIn":"false"}"#) == .unknown && authState(#"{"loggedIn":True}"#) == .unknown
+               && authState(#"{"loggedIn":true}"#) == .unknown
+               && authState(#"{"loggedIn":true,"authMethod":"none"}"#) == .unknown
+               && authState(#"{"loggedIn":true,"authMethod":"<script>me@example.com"}"#) == .unknown
+               && claudeSubscriptionAuthMethods.contains("claude.ai") && !claudeSubscriptionAuthMethods.contains("api_key"), 4271)
+    // The decision table applied after /usage reports no fresh percentages.
+    let noUsage = FetchError("Claude: /usage did not report quota percentages", reason: .usageUnavailable)
+    let outError = claudeUsageError(noUsage, authState: .signedOut)
+    let apiError = claudeUsageError(noUsage, authState: .signedIn(method: "api_key"))
+    try expect(outError.reason == .notLoggedIn && outError.description == "Claude: the CLI is signed out or its login expired (auth status: not logged in)"
+               && apiError.reason == .usageUnavailable && apiError.description.contains("API-key")
+               && claudeUsageError(noUsage, authState: .signedIn(method: "console")).description == apiError.description
+               && claudeUsageError(noUsage, authState: .signedIn(method: "claude.ai")).description == noUsage.description
+               && claudeUsageError(noUsage, authState: .signedIn(method: "oauth_token")).reason == .usageUnavailable
+               && claudeUsageError(noUsage, authState: .unknown).description == noUsage.description
+               && claudeUsageError(noUsage, authState: .unknown).reason == .usageUnavailable, 4272)
     try expect(reason { _ = try parseClaudeUsage("Do you trust the files in this folder?\n1. Yes, proceed", now: now) } == .probeNotTrusted
                && reason { _ = try parseClaudeUsage("Welcome to Claude Code\nSelect login method", now: now) } == .notLoggedIn
                && reason { _ = try codexUsage(fromResponse: Data(#"{"id":2,"error":{"code":-32600}}"#.utf8), now: now) } == .notLoggedIn
@@ -1337,11 +1501,14 @@ private func runFetchFailureSelfTest() throws {
                                     fetchHint(.cliNotFound, kind: .claude), fetchHint(.cliNotFound, kind: .codex),
                                     fetchHint(.failed, kind: .claude)] }
                == ["Run claude once in the probe folder — see README", "Not logged in or no plan limits",
-                   "claude not found", "codex not found", "Check failed — run AILimits --check"], 341)
+                   "claude not found", "codex not found", "Check failed — run AILimits --check"]
+               && withLanguage(.en) { fetchHint(.notLoggedIn, kind: .claude) } == "Sign in to Claude again"
+               && withLanguage(.en) { fetchHintDetail(.notLoggedIn, kind: .claude) }.contains("claude auth login --claudeai")
+               && withLanguage(.ru) { fetchHintDetail(.notLoggedIn, kind: .claude) }.contains("claude auth login --claudeai"), 341)
     try expect(withLanguage(.ru) { [fetchHint(.probeNotTrusted, kind: .claude), fetchHint(.notLoggedIn, kind: .claude),
                                     fetchHint(.cliNotFound, kind: .claude), fetchHint(.cliNotFound, kind: .codex),
                                     fetchHint(.failed, kind: .codex)] }
-               == ["Запустите claude в папке проверки — см. README", "Нет входа или у тарифа нет лимитов",
+               == ["Запустите claude в папке проверки — см. README", "Войдите в Claude заново",
                    "claude не найден", "codex не найден", "Проверка не удалась — запустите AILimits --check"], 342)
     // The trust tooltip names the app's own folder and the commands; nothing account-specific.
     let detail = withLanguage(.en) { fetchHintDetail(.probeNotTrusted, kind: .claude) }

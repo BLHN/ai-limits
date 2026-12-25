@@ -165,8 +165,12 @@ struct AccountExtras {
 enum FetchFailure: String, Sendable {
     /// Claude Code asked whether to trust the probe folder.
     case probeNotTrusted
-    /// The CLI answered but reported no plan limits: not logged in, API-key login, no plan.
+    /// Claude Code's first-run setup is not finished (it shows the theme choice instead of /usage).
+    case setupRequired
+    /// Claude requested sign-in, or Codex did not return plan limits.
     case notLoggedIn
+    /// Claude showed no quota percentages or explicitly marked them as last-known.
+    case usageUnavailable
     /// The CLI binary was not found.
     case cliNotFound
     /// Timeout, early exit or anything else.
@@ -181,7 +185,12 @@ func fetchHint(_ failure: FetchFailure, kind: AccountKind) -> String {
     switch failure {
     case .probeNotTrusted:
         return L("Run claude once in the probe folder — see README", "Запустите claude в папке проверки — см. README")
+    case .setupRequired:
+        return L("Finish Claude Code setup", "Завершите настройку Claude Code")
+    case .usageUnavailable:
+        return L("No fresh quota data", "Нет свежих данных о лимитах")
     case .notLoggedIn:
+        if kind == .claude { return L("Sign in to Claude again", "Войдите в Claude заново") }
         return L("Not logged in or no plan limits", "Нет входа или у тарифа нет лимитов")
     case .cliNotFound:
         let name = kind == .codex ? "codex" : "claude"
@@ -195,7 +204,10 @@ func fetchHint(_ failure: FetchFailure, kind: AccountKind) -> String {
 func fixHint(_ failure: FetchFailure, kind: AccountKind) -> String {
     switch failure {
     case .probeNotTrusted: return L("Claude needs your OK once", "Claude ждёт вашего разрешения")
-    case .notLoggedIn: return L("Not signed in or no plan limits", "Нет входа или у тарифа нет лимитов")
+    case .setupRequired, .usageUnavailable: return fetchHint(failure, kind: kind)
+    case .notLoggedIn:
+        if kind == .claude { return fetchHint(failure, kind: kind) }
+        return L("Not signed in or no plan limits", "Нет входа или у тарифа нет лимитов")
     case .cliNotFound:
         return kind == .codex ? L("Codex CLI is not installed", "Codex CLI не установлен")
                               : L("Claude Code is not installed", "Claude Code не установлен")
@@ -213,12 +225,18 @@ func fetchHintDetail(_ failure: FetchFailure, kind: AccountKind) -> String {
                  "Claude Code спрашивает, доверять ли папке \(claudeProbeFolderDisplay). Откройте её один раз в терминале и подтвердите:\n"
                  + "cd \(claudeProbeFolderDisplay.replacingOccurrences(of: " ", with: "\\ ")) && claude\n"
                  + "Для дополнительного входа: CLAUDE_CONFIG_DIR=<configDir> claude")
+    case .setupRequired:
+        return L("Claude Code shows its first-run setup (theme choice) for this profile instead of /usage. Open Terminal, pick a theme with the arrow keys and Enter, finish the remaining screens, then type /exit. AI Limits never types there.",
+                 "Для этого профиля Claude Code показывает первичную настройку (выбор темы) вместо /usage. Откройте Терминал, стрелками выберите тему и нажмите Enter, пройдите остальные экраны, затем введите /exit. AI Limits сам там ничего не вводит.")
+    case .usageUnavailable:
+        return L("Start a new Claude process with the same profile, not an existing session. Open /usage and look for current percentages. Sign in only if Claude asks. Do not share tokens or config files.",
+                 "Запустите Claude заново с тем же профилем, а не в уже открытой сессии. Проверьте в /usage, есть ли свежие проценты. Входите только по запросу Claude. Не отправляйте токены и файлы настроек.")
     case .notLoggedIn:
         return kind == .codex
             ? L("Run codex and sign in with your ChatGPT account; an API-key login has no plan limits.",
                 "Запустите codex и войдите через аккаунт ChatGPT; при входе по API-ключу лимитов тарифа нет.")
-            : L("Run claude in the probe folder, log in, finish the setup and check that /usage shows the limits.",
-                "Запустите claude в папке проверки, войдите, завершите настройку и проверьте, что /usage показывает лимиты.")
+            : L("The Claude CLI login for this profile expired or is missing. Run claude auth login --claudeai for it and sign in in the browser.",
+                "Вход Claude CLI для этого профиля истёк или не выполнен. Запустите для него claude auth login --claudeai и войдите в браузере.")
     case .cliNotFound:
         return L("Install the CLI or set its path under \"cli\" in accounts.json. AI Limits looks again every 5 minutes.",
                  "Установите CLI или укажите путь в блоке \"cli\" файла accounts.json. AI Limits ищет его заново раз в 5 минут.")
@@ -358,8 +376,8 @@ func sameLoginTitle(_ earlier: String, _ later: String) -> String {
 /// What to do about it, for the later account.
 func sameLoginHint(_ later: String, kind: AccountKind) -> String {
     kind == .claude
-        ? L("Sign \(later) into your other Claude account: open Terminal for its login folder and type /login.",
-            "Войдите в \(later) под другим аккаунтом Claude: откройте Терминал для его папки входа и введите /login.")
+        ? L("Sign \(later) into your other Claude account: Open Terminal starts the sign-in for its login folder; pick the other account in the browser.",
+            "Войдите в \(later) под другим аккаунтом Claude: «Открыть Терминал» запустит вход для его папки входа; выберите в браузере другой аккаунт.")
         : L("Sign \(later) into your other ChatGPT account: open Terminal and run codex login for its folder.",
             "Войдите в \(later) под другим аккаунтом ChatGPT: откройте Терминал и выполните codex login для его папки.")
 }
