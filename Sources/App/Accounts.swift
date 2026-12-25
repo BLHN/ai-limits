@@ -619,13 +619,15 @@ final class CLILocator: @unchecked Sendable {
     private let shellLock = NSLock()
     private var overrides: [String: String] = [:]
     private var shellAnswers: [String: String] = [:]
-    private var shellMisses: [String: Date] = [:]
+    /// `searches`: how many more of them may read .zshrc.
+    private var shellMisses: [String: (at: Date, searches: Int)] = [:]
     /// How long a login-shell "not found" is trusted; matches the 5-minute re-detection.
     let missTTL: TimeInterval
     /// Login-shell lookup; replaceable for the self-test.
-    private let shellLookup: (String) -> String?
+    private let shellLookup: (String, _ interactive: Bool) -> (path: String?, isFinal: Bool)
 
-    init(missTTL: TimeInterval = 300, shellLookup: @escaping (String) -> String? = { loginShellLookup($0) }) {
+    init(missTTL: TimeInterval = 300,
+         shellLookup: @escaping (String, _ interactive: Bool) -> (path: String?, isFinal: Bool) = { loginShellLookup($0, interactive: $1) }) {
         self.missTTL = missTTL
         self.shellLookup = shellLookup
     }
@@ -654,63 +656,105 @@ final class CLILocator: @unchecked Sendable {
         defer { shellLock.unlock() }
         lock.lock()
         let hit = shellAnswers[name]
-        let missedAt = shellMisses[name]
+        let miss = shellMisses[name]
         lock.unlock()
         if let hit { return hit }
-        if let missedAt, now.timeIntervalSince(missedAt) < missTTL { return nil }
-        let answer = shellLookup(name)
+        if let miss, now.timeIntervalSince(miss.at) < missTTL { return nil }
+        // .zshrc can be slow and start all sorts of things: it is read by the first search and by one the user
+        // asks for, not by the repeats. Only when it ran out of time (a Mac still busy starting up), twice more.
+        let searches = miss?.searches ?? 3
+        let (path, isFinal) = shellLookup(name, searches > 0)
         lock.lock()
-        if let answer { shellAnswers[name] = answer; shellMisses[name] = nil } else { shellMisses[name] = now }
+        if let path { shellAnswers[name] = path }
+        shellMisses[name] = path == nil ? (now, isFinal ? 0 : max(0, searches - 1)) : nil
         lock.unlock()
-        return answer
+        return path
     }
 }
 
-/// `$SHELL -lc 'command -v <name>'` with a short timeout. Only an absolute path to an existing
-/// executable is accepted; whatever else a profile prints is ignored.
-func loginShellLookup(_ name: String, timeout: TimeInterval = 4) -> String? {
-    guard !name.isEmpty, name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else { return nil }
-    let manager = FileManager.default
-    let environmentShell = ProcessInfo.processInfo.environment["SHELL"]
-    let accountShell = getpwuid(getuid()).flatMap { $0.pointee.pw_shell.map { String(cString: $0) } }
-    guard let shell = [environmentShell, accountShell, "/bin/zsh"].compactMap({ $0 })
-        .first(where: { $0.hasPrefix("/") && manager.isExecutableFile(atPath: $0) }) else { return nil }
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: shell)
-    process.arguments = ["-lc", "command -v \(name)"]
-    process.currentDirectoryURL = realHome
-    let output = Pipe()
-    process.standardInput = FileHandle.nullDevice
-    process.standardOutput = output
-    process.standardError = FileHandle.nullDevice
-    do { try process.run() } catch { return nil }
-    let pid = process.processIdentifier
-    ChildProcesses.shared.add(pid, group: false)
-    defer {
-        if process.isRunning { process.terminate() }
-        let grace = Date().addingTimeInterval(1)
-        while process.isRunning && Date() < grace { usleep(20_000) }
-        if process.isRunning { kill(pid, SIGKILL) }
-        process.waitUntilExit()
-        ChildProcesses.shared.remove(pid)
-    }
-    let deadline = Date().addingTimeInterval(timeout)
-    let reader = output.fileHandleForReading.fileDescriptor
-    var collected = Data()
-    // A background job started by a profile may keep the pipe open: stop soon after the shell exits.
-    while Date() < deadline {
-        let slice = min(deadline, Date().addingTimeInterval(0.2))
-        if let chunk = readChunk(reader, until: slice) {
-            if chunk.isEmpty { break }
-            collected.append(chunk)
-        } else if !process.isRunning {
-            break
+/// `which <name>` in the user's login shell (`$SHELL -lc`), then, when `interactive`, in one that is also
+/// interactive (`-lic`): only then does zsh read .zshrc, where nvm puts itself. Only an absolute path to an
+/// existing executable of that name is accepted; whatever else a profile prints is ignored. `isFinal` is false
+/// when the last shell ran out of time, so that another search may still find the CLI.
+func loginShellLookup(_ name: String, interactive: Bool, timeout: TimeInterval = 4,
+                      environment: [String: String] = ProcessInfo.processInfo.environment) -> (path: String?, isFinal: Bool) {
+    guard !name.isEmpty, name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else { return (nil, true) }
+    var isFinal = true
+    for flags in interactive ? ["-lc", "-lic"] : ["-lc"] {
+        // `which` is a program of its own, so an alias or a function called "claude" does not hide the file.
+        let output = loginShellOutput(flags, "echo; /usr/bin/which \(name)", timeout: timeout, environment: environment)
+        isFinal = output.isFinal
+        let lines = output.text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        if let path = lines.last(where: { $0.hasPrefix("/") && $0.hasSuffix("/" + name) && FileManager.default.isExecutableFile(atPath: $0) }) {
+            return (path, true)
         }
     }
-    let lines = String(decoding: collected, as: UTF8.self).split(whereSeparator: \.isNewline)
-    guard let last = lines.last.map({ $0.trimmingCharacters(in: .whitespaces) }), last.hasPrefix("/"),
-          manager.isExecutableFile(atPath: last) else { return nil }
-    return last
+    return (nil, isFinal)
+}
+
+/// What `$SHELL <flags> <command>` prints within `timeout` seconds; `isFinal` is false when that was not all. The
+/// shell gets a session of its own: an interactive one would otherwise stop and wait for the terminal that the app
+/// was started from.
+private func loginShellOutput(_ flags: String, _ command: String, timeout: TimeInterval,
+                              environment: [String: String]) -> (text: String, isFinal: Bool) {
+    let accountShell = getpwuid(getuid()).flatMap { $0.pointee.pw_shell.map { String(cString: $0) } }
+    guard let shell = [environment["SHELL"], accountShell, "/bin/zsh"].compactMap({ $0 })
+        .first(where: { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }) else { return ("", false) }
+    var environment = environment
+    // With these, zsh would restore and rewrite the saved session of the Terminal tab they belong to.
+    for key in ["TERM_PROGRAM", "TERM_SESSION_ID"] { environment[key] = nil }
+    // Oh My Zsh: no update and no tmux for a shell that nobody sees.
+    environment["DISABLE_AUTO_UPDATE"] = "true"
+    environment["ZSH_TMUX_AUTOSTARTED"] = "true"
+
+    var ends: [Int32] = [-1, -1]
+    guard pipe(&ends) == 0 else { return ("", false) }
+    defer { close(ends[0]) }
+    for end in ends { _ = fcntl(end, F_SETFD, FD_CLOEXEC) }
+    var actions: posix_spawn_file_actions_t?
+    posix_spawn_file_actions_init(&actions)
+    defer { posix_spawn_file_actions_destroy(&actions) }
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 1)
+    posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
+    posix_spawn_file_actions_addchdir_np(&actions, realHome.path)
+    let child = spawnInOwnSession(shell, [flags, command], environment: environment, actions: &actions)
+    close(ends[1])
+    guard let child else { return ("", false) }
+    ChildProcesses.shared.add(child, group: true, signal: SIGHUP)  // An interactive shell ignores SIGTERM.
+    defer { ChildProcesses.shared.remove(child) }
+
+    let deadline = Date().addingTimeInterval(timeout)
+    var collected = Data()
+    var status: Int32 = 0
+    var ended = false
+    var exited = false
+    // A background job started by a profile may keep the pipe open: stop soon after the shell exits. Such jobs
+    // are left alone unless time runs out, so the end of the output is not yet the end of the wait. A megabyte is
+    // no greeting any more: something in the profile prints without end.
+    while !exited, collected.count < 1 << 20, Date() < deadline {
+        if !ended, let chunk = readChunk(ends[0], until: min(deadline, Date().addingTimeInterval(0.2))) {
+            if chunk.isEmpty { ended = true } else { collected.append(chunk) }
+        } else {
+            exited = waitpid(child, &status, WNOHANG) == child
+            if ended, !exited { usleep(20_000) }
+        }
+    }
+    let isFinal = ended || exited
+    if !exited {
+        // An interactive shell ignores SIGTERM, but whatever holds it up does not.
+        kill(-child, SIGTERM)
+        let grace = Date().addingTimeInterval(1)
+        while !exited, Date() < grace {
+            exited = waitpid(child, &status, WNOHANG) == child
+            if !exited { usleep(20_000) }
+        }
+        if !exited {
+            kill(-child, SIGKILL)
+            _ = waitpid(child, &status, 0)
+        }
+    }
+    return (String(decoding: collected, as: UTF8.self), isFinal)
 }
 
 // MARK: - Log roots

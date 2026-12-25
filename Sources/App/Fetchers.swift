@@ -128,13 +128,14 @@ func childEnvironment(removingClaudeVariables: Bool, executable: String) -> [Str
 final class ChildProcesses: @unchecked Sendable {
     static let shared = ChildProcesses()
     private let lock = NSLock()
-    private var groups: [pid_t: Bool] = [:]  // pid -> signal its whole process group
+    private var signals: [pid_t: (group: Bool, signal: Int32)] = [:]
 
-    func add(_ pid: pid_t, group: Bool) { lock.lock(); groups[pid] = group; lock.unlock() }
-    func remove(_ pid: pid_t) { lock.lock(); groups[pid] = nil; lock.unlock() }
+    /// `group`: signal its whole process group. `signal`: what makes it quit.
+    func add(_ pid: pid_t, group: Bool, signal: Int32 = SIGTERM) { lock.lock(); signals[pid] = (group, signal); lock.unlock() }
+    func remove(_ pid: pid_t) { lock.lock(); signals[pid] = nil; lock.unlock() }
     func terminateAll() {
-        lock.lock(); let current = groups; lock.unlock()
-        for (pid, group) in current { kill(group ? -pid : pid, SIGTERM) }
+        lock.lock(); let current = signals; lock.unlock()
+        for (pid, child) in current { kill(child.group ? -pid : pid, child.signal) }
     }
 }
 
@@ -660,6 +661,28 @@ func claudeProbeDirectory() throws -> URL {
 
 private let TIOCSWINSZ_REQUEST: UInt = 0x8008_7467  // _IOW('t', 103, struct winsize)
 
+/// posix_spawn into a session of its own, with default signals and no descriptors but those in `actions`.
+func spawnInOwnSession(_ executable: String, _ arguments: [String], environment: [String: String],
+                       actions: inout posix_spawn_file_actions_t?) -> pid_t? {
+    var attributes: posix_spawnattr_t?
+    posix_spawnattr_init(&attributes)
+    defer { posix_spawnattr_destroy(&attributes) }
+    var defaults = sigset_t()
+    sigfillset(&defaults)
+    posix_spawnattr_setsigdefault(&attributes, &defaults)
+    var mask = sigset_t()
+    sigemptyset(&mask)
+    posix_spawnattr_setsigmask(&attributes, &mask)
+    let flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
+    posix_spawnattr_setflags(&attributes, Int16(flags))
+
+    let argv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) } + [nil]
+    let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+    defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
+    var child: pid_t = 0
+    return posix_spawn(&child, executable, &actions, &attributes, argv, envp) == 0 ? child : nil
+}
+
 private final class PseudoTerminalChild {
     let master: Int32
     let pid: pid_t
@@ -686,24 +709,9 @@ private final class PseudoTerminalChild {
         posix_spawn_file_actions_adddup2(&actions, 0, 1)
         posix_spawn_file_actions_adddup2(&actions, 0, 2)
         posix_spawn_file_actions_addchdir_np(&actions, directory)
-        var attributes: posix_spawnattr_t?
-        posix_spawnattr_init(&attributes)
-        defer { posix_spawnattr_destroy(&attributes) }
-        var defaults = sigset_t()
-        sigfillset(&defaults)
-        posix_spawnattr_setsigdefault(&attributes, &defaults)
-        var mask = sigset_t()
-        sigemptyset(&mask)
-        posix_spawnattr_setsigmask(&attributes, &mask)
-        let flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
-        posix_spawnattr_setflags(&attributes, Int16(flags))
-
-        let argv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) } + [nil]
-        let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
-        defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
-        var child: pid_t = 0
-        let status = posix_spawn(&child, executable, &actions, &attributes, argv, envp)
-        guard status == 0 else { close(master); throw FetchError("Claude: could not start claude") }
+        guard let child = spawnInOwnSession(executable, arguments, environment: environment, actions: &actions) else {
+            close(master); throw FetchError("Claude: could not start claude")
+        }
         self.master = master
         self.pid = child
         ChildProcesses.shared.add(child, group: true)

@@ -100,7 +100,7 @@ Without a configuration file the app detects the installed CLIs:
 - `codex` found: one Codex account, id `codex`, using the default Codex home.
 - `claude` found: one Claude account, id `claude-1`, using the default login (`~/.claude`, no `CLAUDE_CONFIG_DIR`).
 
-The CLIs are looked up in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.npm-global/bin`, `~/.bun/bin`, `~/.volta/bin` and `~/.claude/local`, and then, if still not found, by asking your login shell (`$SHELL -lc 'command -v claude'`, 4 second limit). Without a file, detection is repeated every 5 minutes, so a CLI installed later into one of those folders shows up by itself. A path found by the login shell is remembered until the app quits; "not found" is remembered for 5 minutes only, so a CLI that is only reachable through your shell's `PATH` (for example under nvm) also shows up within a few minutes of installing it. You can always set its path under `cli` in `accounts.json`.
+The CLIs are looked up in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.npm-global/bin`, `~/.bun/bin`, `~/.volta/bin` and `~/.claude/local`, and then, if still not found, by asking your login shell (`$SHELL -lc 'which claude'`, 4 second limit) and, if it does not know either, once more with `-lic`, so that zsh also reads `.zshrc`, where nvm puts itself. Without a file, detection is repeated every 5 minutes, so a CLI installed later into one of those folders shows up by itself. A path found by the login shell is remembered until the app quits; "not found" is remembered for 5 minutes only, so a CLI that only your login shell's `PATH` leads to also shows up within a few minutes of installing it. `.zshrc` is read at launch and when you press **I installed it, check again** in the setup window, not every 5 minutes: after installing a CLI under nvm, press that button or restart the app. Only when `.zshrc` runs out of those 4 seconds, for example right after the Mac has started, do the next two repeats read it as well. You can always set its path under `cli` in `accounts.json`.
 
 For several Claude or Codex logins, custom names or explicit CLI paths, create `~/Library/Application Support/AILimits/accounts.json`:
 
@@ -247,7 +247,7 @@ What it runs:
 
 - `codex app-server` (with `CODEX_HOME` for an account that has `home`), talking to it over stdin/stdout with four JSON-RPC messages (`initialize`, `initialized`, `account/rateLimits/read`, `account/read`), then stopping it. About once a minute per Codex account. From `account/read` only the login email and plan type are taken, in memory.
 - `claude /usage` in a pseudo-terminal, in the folder `~/Library/Application Support/AILimits/ClaudeProbe`, with all `CLAUDE*` and `ANTHROPIC*` environment variables removed (and `CLAUDE_CONFIG_DIR` set only for an account that has `configDir`). It runs in Claude Code's safe mode (`CLAUDE_CODE_SAFE_MODE=1`), so your hooks, plugins and MCP servers are not started for it. The app sends no keystrokes to Claude (so it never answers the folder trust prompt); it only resizes the terminal to get a fresh repaint, parses the screen text and asks the process to quit. Claude logins are checked one after another, about every 2 minutes (see [Refresh timing](#refresh-timing)).
-- Your login shell, only to find a CLI that is not in the usual folders (`command -v <name>`).
+- Your login shell, only to find a CLI that is not in the usual folders (`which <name>`).
 - Terminal, only when you click **Open Terminal** in the setup window: a `.command` script with fixed content that starts your `claude` or `codex login`. The app sends nothing to it.
 
 These CLIs contact their own services the way they always do when you run them; the app adds no requests of its own to those services and sends no model requests.
@@ -292,7 +292,7 @@ If you change `AI_LIMITS_BUNDLE_ID`, pick an id that is yours (for example `com.
 
 ## Troubleshooting
 
-**"claude CLI not found" / "codex CLI not found", or an account is missing.** Run `AILimits --accounts`. A GUI app starts with a minimal `PATH`, so the app searches the usual folders and then asks your login shell. If your CLI lives elsewhere, or your shell profile prints something unusual, set the path in `accounts.json` under `cli`.
+**"claude CLI not found" / "codex CLI not found", or an account is missing.** Run `AILimits --accounts`. A GUI app starts with a minimal `PATH`, so the app searches the usual folders and then asks your shell; the report does the same and ignores the `PATH` of the terminal it runs in. If your CLI lives elsewhere, or your shell profile prints something unusual, set the path in `accounts.json` under `cli`.
 
 **An account shows "no data" and an amber reason, or "No limits reported".** The account block shows a short reason for a failed check (hover it for the fix); with older numbers still on screen it appears under the account name. `AILimits --check` in a terminal prints the full error, one line per account.
 - "the probe folder is not trusted yet": do the one-time trust step from [First run](#first-run) for that login (with its `CLAUDE_CONFIG_DIR` if it has `configDir`).

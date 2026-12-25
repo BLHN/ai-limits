@@ -1034,6 +1034,7 @@ private let legacySlots = [AccountSlot(id: "codex", kind: .codex, name: "Codex")
     try withLanguage(.en) { try runAccountsSelfTest() }
     try runFetchFailureSelfTest()
     try runClaudeSessionSelfTest()
+    try runShellLookupSelfTest()
     try withLanguage(.en) { try runIdentitySelfTest() }
     try runOnboardingSelfTest()
     try runAccountsSaveSelfTest()
@@ -1888,7 +1889,8 @@ private func runFetchFailureSelfTest() throws {
     // Login-shell misses expire after the TTL so a CLI installed later is found; hits stay cached.
     var calls = 0
     var installed = false
-    let locator = CLILocator(missTTL: 300) { _ in calls += 1; return installed ? "/opt/x/bin/tool" : nil }
+    var readsRunCommands: [Bool] = []
+    let locator = CLILocator(missTTL: 300) { calls += 1; readsRunCommands.append($1); return (installed ? "/opt/x/bin/tool" : nil, true) }
     let start = Date(timeIntervalSince1970: 1_800_000_000)
     let first = locator.shellLocate("tool", now: start)
     installed = true
@@ -1896,6 +1898,18 @@ private func runFetchFailureSelfTest() throws {
     let expired = locator.shellLocate("tool", now: start.addingTimeInterval(301))
     let cachedHit = locator.shellLocate("tool", now: start.addingTimeInterval(10_000))
     try expect(first == nil && cachedMiss == nil && expired == "/opt/x/bin/tool" && cachedHit == "/opt/x/bin/tool" && calls == 2, 345)
+    // .zshrc is read by the first search and by one the user asks for, not by the repeats every five minutes.
+    installed = false
+    _ = locator.shellLocate("other", now: start)
+    _ = locator.shellLocate("other", now: start.addingTimeInterval(301))
+    locator.forgetMisses()
+    _ = locator.shellLocate("other", now: start.addingTimeInterval(302))
+    try expect(readsRunCommands == [true, false, true, false, true], 4560)
+    // Unless it ran out of time (a Mac still busy starting up): then the next two repeats read it as well.
+    readsRunCommands = []
+    let busy = CLILocator(missTTL: 300) { readsRunCommands.append($1); return (nil, !$1) }
+    for minute in 0..<30 { _ = busy.shellLocate("tool", now: start.addingTimeInterval(Double(minute) * 60)) }
+    try expect(readsRunCommands == [true, true, true, false, false, false], 4566)
 }
 
 /// A stand-in for a CLI: a shell script in the test's own folder.
@@ -1904,6 +1918,75 @@ private func makeFakeCLI(_ name: String, in folder: URL, script: String) throws 
     try Data(script.utf8).write(to: file)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
     return file.path
+}
+
+/// The search for a CLI through zsh, with made-up profiles in a temporary home.
+private func runShellLookupSelfTest() throws {
+    let manager = FileManager.default
+    let temp = manager.temporaryDirectory.appendingPathComponent("ai-limits-selftest-\(UUID().uuidString)")
+    defer { try? manager.removeItem(at: temp) }
+    /// A home with these profile files and a `claude` in its nvm folder; what the search finds there, and how long it takes.
+    func search(_ files: [String: String], interactive: Bool = true, inherited: [String: String] = [:], timeout: TimeInterval = 4) throws
+        -> (found: Bool, isFinal: Bool, seconds: TimeInterval, home: URL) {
+        let home = temp.appendingPathComponent(UUID().uuidString)
+        let bin = home.appendingPathComponent(".nvm/versions/node/v24.1.0/bin")
+        try manager.createDirectory(at: bin, withIntermediateDirectories: true)
+        let cli = try makeFakeCLI("claude", in: bin, script: "#!/bin/sh\n")
+        for (name, text) in files { try Data(text.utf8).write(to: home.appendingPathComponent(name)) }
+        var environment = ["HOME": home.path, "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        environment.merge(inherited) { $1 }
+        let started = Date()
+        let answer = loginShellLookup("claude", interactive: interactive, timeout: timeout, environment: environment)
+        return (answer.path == cli, answer.isFinal, Date().timeIntervalSince(started), home)
+    }
+    func appears(_ file: URL) -> Bool {
+        let deadline = Date().addingTimeInterval(10)
+        while !manager.fileExists(atPath: file.path), Date() < deadline { usleep(20_000) }
+        return manager.fileExists(atPath: file.path)
+    }
+    let nvm = "export PATH=\"$HOME/.nvm/versions/node/v24.1.0/bin:$PATH\"\n"
+    let nowhere = try search([:])
+    try expect(try search([".zprofile": nvm]).found && !nowhere.found && nowhere.isFinal, 4561)
+    // nvm writes itself to .zshrc, which zsh reads only when it is interactive.
+    try expect(try search([".zshrc": nvm]).found && search([".zshrc": nvm], interactive: false).found == false, 4562)
+    // What a .zshrc may also hold: an alias of the same name, output without a line end, a farewell in .zlogout.
+    try expect(try search([".zshrc": nvm + "alias claude='claude --verbose'\nprintf '\\033]0;title\\007hello '\n", ".zlogout": "echo bye\n"]).found, 4563)
+    // One that never ends is given up on, with everything it started.
+    let marker = "29.\(Int.random(in: 100_000...999_999))"
+    let stuck = try search([".zshrc": "sleep \(marker)\n"], timeout: 0.7)
+    let leftovers = Process()
+    leftovers.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+    leftovers.arguments = ["-f", "sleep \(marker)"]
+    leftovers.standardOutput = FileHandle.nullDevice
+    try leftovers.run()
+    leftovers.waitUntilExit()
+    try expect(!stuck.found && stuck.seconds < 6 && leftovers.terminationStatus == 1, 4564)
+    try expect(!stuck.isFinal, 4567)
+    // One that floods the output is given up on at once, not collected until time runs out.
+    let flood = try search([".zshrc": "/usr/bin/head -c 3000000 /dev/zero | /usr/bin/tr '\\0' x\nsleep 30\n"], timeout: 12)
+    try expect(!flood.found && !flood.isFinal && flood.seconds < 12, 4570)
+    // Started from a Terminal tab, an interactive zsh would take over that tab's saved session and history.
+    let tab = try search([".zshrc": nvm], inherited: ["TERM_PROGRAM": "Apple_Terminal", "TERM_SESSION_ID": "made-up-tab"])
+    try expect(tab.found && !manager.fileExists(atPath: tab.home.appendingPathComponent(".zsh_sessions").path)
+               && !manager.fileExists(atPath: tab.home.appendingPathComponent(".zsh_history").path), 4565)
+    // What a profile starts in the background lives on, also when the shell's output ends before the shell does.
+    let served = try search([".zprofile": nvm + """
+    (until [ -e ~/ping ] || [ ! -e ~ ]; do sleep 0.05; done; echo > ~/pong) >/dev/null 2>&1 &
+    trap 'exec 1>&-; sleep 0.1' EXIT
+    """])
+    try Data().write(to: served.home.appendingPathComponent("ping"))
+    try expect(served.found && appears(served.home.appendingPathComponent("pong")), 4568)
+    // Quitting the app ends a shell that .zshrc holds up; SIGTERM alone does nothing to an interactive one.
+    let (began, never, ended) = (temp.appendingPathComponent("began"), temp.appendingPathComponent("never"), temp.appendingPathComponent("ended"))
+    Thread.detachNewThread {
+        _ = try? search([".zshrc": "echo > '\(began.path)'; until [ -e '\(never.path)' ]; do sleep 0.1; done\n"], timeout: 30)
+        try? Data().write(to: ended)
+    }
+    let isBusy = appears(began)
+    ChildProcesses.shared.terminateAll()
+    let isOver = appears(ended)
+    try Data().write(to: never)
+    try expect(isBusy && isOver && appears(ended), 4569)
 }
 
 /// Whole `claude /usage` sessions against a stand-in that paints like Claude Code 2.1.332: the numbers of an
@@ -2628,7 +2711,11 @@ private func runCheck() -> Bool {
         }
         // CLI reports stay English whatever the UI language; the self-test above follows it on purpose.
         let reportFlags: Set = ["--prices", "--update-prices", "--analytics", "--accounts", "--check"]
-        if CommandLine.arguments.contains(where: reportFlags.contains) { L10n.language = .en }
+        if CommandLine.arguments.contains(where: reportFlags.contains) {
+            L10n.language = .en
+            // A report tells what the app sees, and Finder starts the app without this terminal's PATH.
+            setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1)
+        }
         if CommandLine.arguments.contains("--prices") {
             runPricesReport()
             return
