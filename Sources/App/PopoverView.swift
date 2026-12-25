@@ -485,14 +485,15 @@ struct ForecastBlock: View {
         return account.weeklyWindow ?? weekWindow
     }
 
-    private func forecast(_ meter: Meter, _ account: AccountRow) -> (text: String, ink: Color) {
+    func forecast(_ meter: Meter, _ account: AccountRow) -> (text: String, ink: Color) {
         let quota = meter.quota
         // Unknown or past resets keep shortReset's own wording instead of a prefixed date.
         let reset = parsedDate(quota.resetsAt).flatMap { $0 > now ? resetMoment($0, now: now) : nil }
         if quota.remaining == 0 {
             return (reset.map { L("empty until ", "пусто до ") + $0.text } ?? shortReset(quota, now: now), Palette.red)
         }
-        guard let window = window(meter, account), let pace = paceReading(quota, window: window, now: now) else {
+        if isMeasurementStale(account.usage, now: now) { return (ageLabel(account.usage, now: now), Palette.amber) }
+        guard let window = window(meter, account), let pace = paceReading(quota, window: window, measuredAt: parsedDate(account.usage?.updatedAt), now: now) else {
             return (reset != nil ? L("resets ", "сброс ") + shortReset(quota, now: now) : shortReset(quota, now: now), Palette.muted)
         }
         if let runsOut = pace.runsOut { return (L("runs out ", "кончится ") + paceMoment(runsOut, now: now), Palette.amber) }
@@ -533,6 +534,13 @@ struct ForecastBlock: View {
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(L("\(account.name), \(meter.label): \(percentText(meter.quota)) left, \(reading.text)",
                                                  "\(account.name), \(meter.label): осталось \(percentText(meter.quota)), \(reading.text)"))
+                        }
+                        // Ages stand where the forecasts were; this says why there is nothing newer.
+                        if let failure = account.failure, isMeasurementStale(account.usage, now: now) {
+                            Text(fixHint(failure, kind: account.kind)).font(.system(size: 11)).foregroundStyle(Palette.amber.opacity(0.8))
+                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .help(fetchHintDetail(failure, kind: account.kind))
                         }
                     }
                 }

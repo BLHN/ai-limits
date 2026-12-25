@@ -2140,10 +2140,10 @@ private func runAccountsSelfTest() throws {
     // Pace: a 7-day window that resets in 3.5 days is half elapsed.
     let now = parsedDate("2026-11-10T06:00:00Z")!
     let reset = iso8601(now.addingTimeInterval(3.5 * 86_400))
-    try expect(paceReading(Quota(usedPercent: 52, resetsAt: reset), window: weekWindow, now: now)?.status == .onTrack, 100)
-    try expect(paceReading(Quota(usedPercent: 30, resetsAt: reset), window: weekWindow, now: now)
+    try expect(paceReading(Quota(usedPercent: 52, resetsAt: reset), window: weekWindow, measuredAt: now, now: now)?.status == .onTrack, 100)
+    try expect(paceReading(Quota(usedPercent: 30, resetsAt: reset), window: weekWindow, measuredAt: now, now: now)
                == PaceReading(status: .reserve(20), runsOut: nil), 101)
-    let over = paceReading(Quota(usedPercent: 75, resetsAt: reset), window: weekWindow, now: now)
+    let over = paceReading(Quota(usedPercent: 75, resetsAt: reset), window: weekWindow, measuredAt: now, now: now)
     // 75 % used after 3.5 days: 100 % after 4.667 days, i.e. 1.1667 days from now.
     try expect(over?.status == .overspend(25), 102)
     // Split into typed constants: the one-line form is too slow for older type checkers.
@@ -2156,13 +2156,40 @@ private func runAccountsSelfTest() throws {
                && withLanguage(.en) { paceCaption(PaceReading(status: .reserve(12), runsOut: nil), now: now) } == "12% under pace"
                && withLanguage(.en) { paceCaption(PaceReading(status: .onTrack, runsOut: nil), now: now) } == "On pace", 105)
     let barelyStarted = iso8601(now.addingTimeInterval(weekWindow - 3600))
-    try expect(paceReading(Quota(usedPercent: 5, resetsAt: barelyStarted), window: weekWindow, now: now) == nil, 106)
-    try expect(paceReading(Quota(usedPercent: 100, resetsAt: reset), window: weekWindow, now: now) == nil, 107)
-    try expect(paceReading(Quota(usedPercent: 40, resetsAt: nil), window: weekWindow, now: now) == nil, 108)
-    try expect(paceReading(Quota(usedPercent: 40, resetsAt: iso8601(now.addingTimeInterval(-60))), window: weekWindow, now: now) == nil, 109)
+    try expect(paceReading(Quota(usedPercent: 5, resetsAt: barelyStarted), window: weekWindow, measuredAt: now, now: now) == nil, 106)
+    try expect(paceReading(Quota(usedPercent: 100, resetsAt: reset), window: weekWindow, measuredAt: now, now: now) == nil, 107)
+    try expect(paceReading(Quota(usedPercent: 40, resetsAt: nil), window: weekWindow, measuredAt: now, now: now) == nil, 108)
+    try expect(paceReading(Quota(usedPercent: 40, resetsAt: iso8601(now.addingTimeInterval(-60))), window: weekWindow, measuredAt: now, now: now) == nil, 109)
     // Session window: 2.5 h of 5 h elapsed, 80 % used runs out in 37.5 minutes.
-    let session = paceReading(Quota(usedPercent: 80, resetsAt: iso8601(now.addingTimeInterval(9000))), window: claudeSessionWindow, now: now)
+    let session = paceReading(Quota(usedPercent: 80, resetsAt: iso8601(now.addingTimeInterval(9000))), window: claudeSessionWindow, measuredAt: now, now: now)
     try expect(session?.status == .overspend(30) && abs((session?.runsOut?.timeIntervalSince(now) ?? 0) - 2250) < 1, 110)
+
+    // Pace belongs to the moment of the measurement. A day and a half without a new one changes nothing in it:
+    // 60 % used in half a week stays "10 % over", and must not drift to "11 % under" while the numbers stand still.
+    let spent = Quota(usedPercent: 60, resetsAt: reset)
+    let measured = paceReading(spent, window: weekWindow, measuredAt: now, now: now)
+    for hours in [1.0, 18, 36, 60] {
+        try expect(measured?.status == .overspend(10)
+                   && paceReading(spent, window: weekWindow, measuredAt: now, now: now.addingTimeInterval(hours * 3600)) == measured, 4540)
+    }
+    try expect(paceReading(spent, window: weekWindow, measuredAt: now, now: now.addingTimeInterval(3.6 * 86_400)) == nil
+               && paceReading(spent, window: weekWindow, measuredAt: nil, now: now) == nil, 4541)
+    // The projected end can pass before the next measurement; a bare weekday would then read as next week's.
+    let afterwards = now.addingTimeInterval(3 * 86_400)
+    try expect(withLanguage(.en) { paceCaption(measured!, now: afterwards) } == "10% over pace · may have run out"
+               && withLanguage(.ru) { paceCaption(measured!, now: afterwards) } == "Перерасход 10% · лимит мог кончиться", 4542)
+    // The Analytics tab: a forecast for a fresh measurement, its age for an old one. "Empty until" stays true either way.
+    func outlook(_ quota: Quota, after seconds: TimeInterval) -> String {
+        let account = AccountRow(id: "claude-1", name: "Claude", kind: .claude,
+                                 usage: Usage(provider: "claude", updatedAt: iso8601(now), primary: nil, secondary: quota))
+        return withLanguage(.en) {
+            ForecastBlock(accounts: [account], now: now.addingTimeInterval(seconds)).forecast(meters(for: account)[0], account).text
+        }
+    }
+    try expect(outlook(spent, after: 60).hasPrefix("runs out ") && outlook(spent, after: 600) == "10 min ago"
+               && outlook(spent, after: 36 * 3600) == "36 h ago"
+               && outlook(Quota(usedPercent: 40, resetsAt: reset), after: 60) == "lasts until reset"
+               && outlook(Quota(usedPercent: 100, resetsAt: reset), after: 36 * 3600).hasPrefix("empty until "), 4543)
 
     // History: sampling rule, null round trip, pruning, weekly points.
     let usage = Usage(provider: "claude", updatedAt: nil, primary: nil, secondary: Quota(usedPercent: 33.33, resetsAt: nil))

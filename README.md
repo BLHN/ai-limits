@@ -20,8 +20,8 @@ Screenshots are rendered from fixture data, not from a real account.
 
 - Remaining limits for up to 8 accounts, any mix of Claude and Codex logins: session, week, and per-model weekly windows such as a model-only limit, each with its reset time. Percentages are what is **left**; a dash means "no data", not zero.
 - The plan and login email of each account under its name ("Claude Max · you@example.com"), so "Claude 1" and "Claude 2" are easy to tell apart, and a warning when two accounts are signed into the same login. "Hide Emails" in the icon menu masks them as `y•••@example.com`. See [Login emails](#login-emails).
-- Pace line under each weekly bar: "On pace", "N% under pace" or "N% over pace", plus "lasts until ..." when the current rate would empty the limit before it resets.
-- Limit forecast on the Analytics tab for every window: lasts until reset, runs out at a given time, or empty until the reset.
+- Pace line under each weekly bar: "On pace", "N% under pace" or "N% over pace", plus "lasts until ..." when the current rate would empty the limit before it resets. It is worked out for the moment of the last successful check.
+- Limit forecast on the Analytics tab for every window: lasts until reset, runs out at a given time, or empty until the reset. With no new numbers for more than three minutes it shows their age and the reason instead.
 - Next payment date: read automatically for Claude, set by hand in `billing.json` for anything else.
 - Token analytics from the local Claude Code and Codex logs for Today, 7 days and 30 days: totals per provider and per model, and an estimated cost at public API prices.
 - Bar chart of tokens per day for the last 30 days.

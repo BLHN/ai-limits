@@ -256,7 +256,7 @@ struct LimitsSummary: View {
     var hideEmails = false
 
     private func isStale(_ account: AccountRow) -> Bool {
-        (measurementAge(account.usage, now: now) ?? .infinity) > 180
+        isMeasurementStale(account.usage, now: now)
     }
     private var stale: Bool { sourceError || accounts.contains(where: isStale) }
     private var hairline: Color { Palette.text.opacity(0.08) }
@@ -496,7 +496,7 @@ struct LimitsSummary: View {
                         ForEach(items) { meter in
                             MeterLine(meter: meter, now: now, height: dense ? 15 : 18)
                             if showsPace && meter.id == "week",
-                               let pace = paceReading(meter.quota, window: account.weeklyWindow ?? weekWindow, now: now) {
+                               let pace = paceReading(meter.quota, window: account.weeklyWindow ?? weekWindow, measuredAt: parsedDate(account.usage?.updatedAt), now: now) {
                                 PaceLine(pace: pace, now: now)
                             }
                         }

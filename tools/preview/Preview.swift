@@ -75,6 +75,8 @@ import SwiftUI
         try render(PopoverContent(accounts: failing, now: now, usage: [:], prices: [:], firstScanRunning: false, lastScan: nil,
                                   history: [], codexPlan: nil, tab: .limits, animated: false, onSetUp: {}, onFix: { _ in }),
                    dir + "/popover-errors-fix.png")
+        try render(PopoverContent(accounts: failing, now: now, usage: [:], prices: [:], firstScanRunning: false, lastScan: nil,
+                                  history: [], codexPlan: nil, tab: .analytics, animated: false), dir + "/popover-analytics-errors.png")
         try render(LimitsSummary(accounts: [], now: now, size: .panel, onSetUp: {}).padding(18).frame(width: 380), dir + "/panel-empty-setup.png")
 
         // Popover fixtures: 30 days of token usage, a week of limit history, a Codex plan.

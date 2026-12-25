@@ -274,6 +274,11 @@ func measurementAge(_ usage: Usage?, now: Date) -> TimeInterval? {
     return age >= -10 ? max(0, age) : nil
 }
 
+/// No new measurement for three minutes: the numbers are then shown with their age.
+func isMeasurementStale(_ usage: Usage?, now: Date) -> Bool {
+    (measurementAge(usage, now: now) ?? .infinity) > 180
+}
+
 func ageLabel(_ usage: Usage?, now: Date) -> String {
     guard let age = measurementAge(usage, now: now) else { return L("no data", "нет данных") }
     if age < 60 { return L("\(Int(age)) s ago", "\(Int(age)) с назад") }
@@ -472,12 +477,13 @@ struct PaceReading: Equatable {
     let runsOut: Date?
 }
 
-/// Elapsed share of the window against the used share. nil when the reset is unknown or
-/// past, the window has barely started (< 3 % elapsed) or the limit is already exhausted.
-func paceReading(_ quota: Quota, window: TimeInterval, now: Date) -> PaceReading? {
-    guard window > 0, let reset = parsedDate(quota.resetsAt), reset > now, quota.remaining > 0 else { return nil }
+/// Elapsed share of the window against the used share, both at the moment of the measurement: the time
+/// that has passed since says nothing about the use. nil when the reset is unknown or past, the window
+/// had barely started (< 3 % elapsed) or the limit is already exhausted.
+func paceReading(_ quota: Quota, window: TimeInterval, measuredAt: Date?, now: Date) -> PaceReading? {
+    guard window > 0, let measuredAt, let reset = parsedDate(quota.resetsAt), reset > now, quota.remaining > 0 else { return nil }
     let start = reset.addingTimeInterval(-window)
-    let elapsedSeconds = now.timeIntervalSince(start)
+    let elapsedSeconds = min(measuredAt, now).timeIntervalSince(start)
     let elapsed = elapsedSeconds / window
     guard elapsed >= 0.03, elapsed <= 1 else { return nil }
     let used = max(0, min(100, quota.usedPercent)) / 100
@@ -512,6 +518,9 @@ func paceCaption(_ pace: PaceReading, now: Date) -> String {
     case .reserve(let points): text = L("\(points)% under pace", "Запас \(points)%")
     case .overspend(let points): text = L("\(points)% over pace", "Перерасход \(points)%")
     }
-    if let runsOut = pace.runsOut { text += L(" · lasts until ", " · хватит до ") + paceMoment(runsOut, now: now) }
+    if let runsOut = pace.runsOut {
+        text += runsOut > now ? L(" · lasts until ", " · хватит до ") + paceMoment(runsOut, now: now)
+                              : L(" · may have run out", " · лимит мог кончиться")
+    }
     return text
 }
