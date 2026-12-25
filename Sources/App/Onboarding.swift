@@ -115,6 +115,8 @@ struct AddLoginForm: Equatable {
 @MainActor @Observable final class OnboardingModel {
     var step: OnboardingStep
     var drafts: [AccountDraft] = []
+    /// false while the installed CLIs are still being looked up: `drafts` is not the real list yet.
+    var isLoaded: Bool
     /// Extra Claude and Codex login folders found in the home folder and not in the list.
     var suggestions: [LoginSuggestion] = []
     var addForm: AddLoginForm?
@@ -140,21 +142,25 @@ struct AddLoginForm: Equatable {
     @ObservationIgnored let isStatic: Bool
     @ObservationIgnored let home: URL
     @ObservationIgnored let probeFolder: String
+    @ObservationIgnored let accountsFile: URL
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var lastRecheck: [String: Date] = [:]
     @ObservationIgnored private var saveTask: Task<Void, Never>?
-    @ObservationIgnored private var edited = false
+    /// What `drafts` were when they were loaded or last saved.
+    @ObservationIgnored private var base = AccountsBase()
 
     /// How long a card keeps re-checking after its fix opened Terminal.
     static let watchDuration: TimeInterval = 180
 
     init(services: OnboardingServices, step: OnboardingStep = .welcome, isStatic: Bool = false,
-         home: URL = realHome, probeFolder: String = claudeProbeFolderURL.path) {
+         home: URL = realHome, probeFolder: String = claudeProbeFolderURL.path, accountsFile: URL = accountsURL) {
         self.services = services
         self.step = step
         self.isStatic = isStatic
+        self.isLoaded = isStatic
         self.home = home
         self.probeFolder = probeFolder
+        self.accountsFile = accountsFile
     }
 
     func start() {
@@ -163,9 +169,11 @@ struct AddLoginForm: Equatable {
         if let configuration = services.configuration() {
             load(configuration)
         } else {
+            let file = accountsFile
+            let home = home
             Task {
-                let loaded = await Task.detached(priority: .userInitiated) { loadAccountsConfiguration() }.value
-                if !edited { load(loaded) }
+                let loaded = await Task.detached(priority: .userInitiated) { loadAccountsConfiguration(from: file, home: home) }.value
+                load(loaded)
             }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -181,6 +189,8 @@ struct AddLoginForm: Equatable {
 
     func load(_ configuration: AccountsConfiguration) {
         drafts = configuration.accounts.map(AccountDraft.init)
+        base = AccountsBase(accounts: drafts, fromFile: configuration.fromFile)
+        isLoaded = true
         refreshSuggestions()
     }
 
@@ -196,7 +206,7 @@ struct AddLoginForm: Equatable {
 
     func state(of draft: AccountDraft) -> AccountCheckState { services.state(draft) }
 
-    var canAdd: Bool { drafts.count < maxAccounts }
+    var canAdd: Bool { isLoaded && drafts.count < maxAccounts }
     var hasCodex: Bool { drafts.contains { $0.kind == .codex } }
     var hasDefaultClaude: Bool { hasDefaultLogin(.claude) }
     func hasDefaultLogin(_ kind: AccountKind) -> Bool { drafts.contains { $0.kind == kind && $0.directory == nil } }
@@ -268,14 +278,12 @@ struct AddLoginForm: Equatable {
     func rename(_ id: String, to name: String) {
         guard let index = drafts.firstIndex(where: { $0.id == id }) else { return }
         drafts[index].name = String(name.prefix(32))
-        edited = true
         scheduleSave()
     }
 
     func remove(_ id: String) {
         drafts.removeAll { $0.id == id }
         watching[id] = nil
-        edited = true
         refreshSuggestions()
         save()
     }
@@ -286,7 +294,6 @@ struct AddLoginForm: Equatable {
         let target = index + offset
         guard drafts.indices.contains(target) else { return }
         drafts.swapAt(index, target)
-        edited = true
         save()
     }
 
@@ -295,7 +302,6 @@ struct AddLoginForm: Equatable {
         drafts.append(AccountDraft(id: nextAccountID(kind: suggestion.kind, existing: drafts.map(\.id)), kind: suggestion.kind,
                                    name: suggestedName(forFolder: suggestion.path, kind: suggestion.kind), directory: suggestion.path))
         suggestions.removeAll { $0 == suggestion }
-        edited = true
         save()
     }
 
@@ -305,7 +311,6 @@ struct AddLoginForm: Equatable {
         if !hasDefaultLogin(kind) {
             drafts.append(AccountDraft(id: nextAccountID(kind: kind, existing: drafts.map(\.id)), kind: kind,
                                        name: kind == .claude ? "Claude" : "Codex", directory: nil))
-            edited = true
             save()
             return
         }
@@ -377,7 +382,6 @@ struct AddLoginForm: Equatable {
                                    name: name, directory: standard))
         suggestions.removeAll { URL(fileURLWithPath: $0.path).standardizedFileURL.path == standard }
         addForm = nil
-        edited = true
         save()
     }
 
@@ -394,17 +398,30 @@ struct AddLoginForm: Equatable {
         }
     }
 
-    /// Writes accounts.json and lets the running app pick it up at once. An empty list is not
-    /// written: the app would fall back to detection and bring the accounts back.
+    /// Writes the changes to accounts.json and lets the running app pick them up at once. An empty
+    /// list is not written: the app would fall back to detection and bring the accounts back.
     func save() {
         guard !isStatic, !drafts.isEmpty else { return }
         do {
-            try writeAccountsFile(drafts: drafts, home: home)
+            base = try writeAccountsFile(drafts: drafts, base: base, to: accountsFile, home: home)
+            drafts = base.accounts
             notice = nil
             services.saved()
+        } catch AccountsFileError.unreadable {
+            notice = L("accounts.json can't be read, so nothing was saved. Check the file's permissions.",
+                       "accounts.json не читается, поэтому ничего не сохранено. Проверьте права на файл.")
         } catch {
             notice = L("Could not save accounts.json.", "Не удалось сохранить accounts.json.")
         }
+    }
+
+    var connectedCount: Int { drafts.filter { state(of: $0).summary != nil && state(of: $0).failure == nil }.count }
+
+    /// Title of the last step. A notice there is about a list that was not saved.
+    var finishTitle: String {
+        if drafts.isEmpty { return L("No accounts yet", "Аккаунтов пока нет") }
+        if notice != nil { return L("Accounts not saved", "Аккаунты не сохранены") }
+        return connectedCount == drafts.count ? L("You are set", "Всё готово") : L("Accounts saved", "Аккаунты сохранены")
     }
 
     // MARK: Fixes
@@ -705,7 +722,7 @@ struct OnboardingView: View {
             }
             if let notice = model.notice {
                 Text(notice).font(.system(size: 11)).foregroundStyle(Palette.amber.opacity(0.9))
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
             if model.step == .accounts {
@@ -848,8 +865,10 @@ struct AccountsStep: View {
     }
 
     private var emptyNote: some View {
-        Text(L("No Claude Code or Codex account here yet. Add the ones you use; each card shows how to install and sign in.",
-               "Здесь пока нет аккаунтов Claude Code или Codex. Добавьте те, которыми пользуетесь: карточка подскажет, как установить и войти."))
+        Text(model.isLoaded
+             ? L("No Claude Code or Codex account here yet. Add the ones you use; each card shows how to install and sign in.",
+                 "Здесь пока нет аккаунтов Claude Code или Codex. Добавьте те, которыми пользуетесь: карточка подскажет, как установить и войти.")
+             : L("Looking for installed CLIs…", "Ищу установленные CLI…"))
             .font(.system(size: 12)).foregroundStyle(Palette.muted)
             .fixedSize(horizontal: false, vertical: true)
             .padding(14)
@@ -872,7 +891,7 @@ struct AccountsStep: View {
                 .disabled(!model.canAdd)
                 Spacer(minLength: 0)
             }
-            Text(model.canAdd
+            Text(model.canAdd || !model.isLoaded
                  ? L("The first Claude and Codex accounts use the default login; each extra subscription gets its own login folder, and you sign in there once.",
                      "Первые аккаунты Claude и Codex используют основной вход; каждой дополнительной подписке нужна своя папка входа, войти в неё нужно один раз.")
                  : L("AI\u{00A0}Limits shows up to \(maxAccounts) accounts. Remove one to add another.",
@@ -1374,11 +1393,9 @@ struct FinishStep: View {
     @Bindable var model: OnboardingModel
 
     var body: some View {
-        let connected = model.drafts.filter { model.state(of: $0).summary != nil && model.state(of: $0).failure == nil }.count
+        let connected = model.connectedCount
         VStack(alignment: .leading, spacing: 0) {
-            let allConnected = !model.drafts.isEmpty && connected == model.drafts.count
-            Text(model.drafts.isEmpty ? L("No accounts yet", "Аккаунтов пока нет")
-                 : allConnected ? L("You are set", "Всё готово") : L("Accounts saved", "Аккаунты сохранены"))
+            Text(model.finishTitle)
                 .font(.system(size: 17, weight: .semibold)).foregroundStyle(Palette.text)
             Text(model.drafts.isEmpty
                  ? L("You can add them any time from the menu bar icon. A few optional extras:",

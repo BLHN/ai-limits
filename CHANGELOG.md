@@ -10,6 +10,7 @@
 - A Claude reset date that names the year ("Jan 1, 2027 at 5am") or has a comma before the time ("Dec 1, 11am") is read correctly.
 - A Claude check ends as soon as `/usage` shows fresh numbers: about 3 seconds instead of 17. Claude Code reads the last seven days of its logs while that screen is open, so on a busy profile every check read 8 to 16 GB; now it is up to about 2 GB. Your hooks, plugins and MCP servers are no longer started for a check, and Claude Code is given time to quit by itself.
 - Codex: a network or service failure is called "Check failed" instead of "Not logged in", an expired login still asks you to sign in, and an API-key login or a plan without limits has its own note. `--check` prints the error code and HTTP status.
+- The setup window writes only what you changed in it: entries of `accounts.json` with mistakes, past the first 8 or edited meanwhile are no longer erased, a file that cannot be read is not replaced, and accounts can be added only after the installed CLIs have been looked up.
 
 ## 1.5.0 - login emails, 8 accounts
 

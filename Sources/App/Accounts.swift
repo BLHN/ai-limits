@@ -66,6 +66,10 @@ struct ParsedAccountsFile {
     var accounts: [AccountConfig]
     var cli: [String: String]
     var problems: [String]
+    /// Place in the file's list of every id in it: of the usable entry, else of the first one with that id.
+    var places: [String: Int]
+    /// Place of an entry dropped for repeating the id or the Codex home of an earlier one -> id of that one.
+    var repeats: [Int: String]
 }
 
 /// Pure parser. nil when the data is not a JSON object with an "accounts" list; otherwise bad
@@ -75,16 +79,20 @@ func parseAccountsFile(_ data: Data, home: URL, isExecutable: (String) -> Bool) 
           let list = object["accounts"] as? [Any] else { return nil }
     var problems: [String] = []
     var entries: [(id: String, kind: AccountKind, name: String?, directory: String?)] = []
+    var places: [String: Int] = [:]
+    var repeats: [Int: String] = [:]
     for (offset, item) in list.enumerated() {
         let label = L("entry \(offset + 1)", "запись \(offset + 1)")
         guard let entry = item as? [String: Any] else {
             problems.append(L("\(label) is not an object", "\(label) не объект")); continue
         }
+        if let id = entry["id"] as? String, places[id] == nil { places[id] = offset }
         guard let id = entry["id"] as? String, isValidAccountID(id) else {
             problems.append(L("\(label): id must be 1-32 characters a-z, 0-9 or -",
                               "\(label): id должен быть из 1-32 символов a-z, 0-9 или -")); continue
         }
         guard !entries.contains(where: { $0.id == id }) else {
+            repeats[offset] = id
             problems.append(L("\(label): duplicate id \"\(id)\"", "\(label): повторный id \"\(id)\"")); continue
         }
         guard let kind = (entry["type"] as? String).flatMap(AccountKind.init(rawValue:)) else {
@@ -101,7 +109,8 @@ func parseAccountsFile(_ data: Data, home: URL, isExecutable: (String) -> Bool) 
         // Several Codex logins need separate homes; only one may use the default (~/.codex).
         if kind == .codex {
             let homeKey = codexHomeKey(directory, home: home)
-            if entries.contains(where: { $0.kind == .codex && codexHomeKey($0.directory, home: home) == homeKey }) {
+            if let earlier = entries.first(where: { $0.kind == .codex && codexHomeKey($0.directory, home: home) == homeKey }) {
+                repeats[offset] = earlier.id
                 problems.append(directory == nil || homeKey == codexHomeKey(nil, home: home)
                     ? L("\(label): only one codex account can use the default home; give it its own \"home\"",
                         "\(label): основной home может быть только у одного аккаунта codex; укажите отдельный \"home\"")
@@ -112,6 +121,7 @@ func parseAccountsFile(_ data: Data, home: URL, isExecutable: (String) -> Bool) 
         }
         let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         entries.append((id, kind, name.flatMap { $0.isEmpty ? nil : String($0.prefix(32)) }, directory))
+        places[id] = offset
     }
     if entries.count > maxAccounts {
         problems.append(L("only the first \(maxAccounts) accounts are shown", "показаны только первые \(maxAccounts) \(ruPlural(maxAccounts, "аккаунт", "аккаунта", "аккаунтов"))"))
@@ -143,7 +153,7 @@ func parseAccountsFile(_ data: Data, home: URL, isExecutable: (String) -> Bool) 
             }
         }
     }
-    return ParsedAccountsFile(accounts: accounts, cli: cli, problems: problems)
+    return ParsedAccountsFile(accounts: accounts, cli: cli, problems: problems, places: places, repeats: repeats)
 }
 
 /// Comparable Codex home: the folder, with the default (no "home") meaning ~/.codex.
@@ -191,9 +201,9 @@ func resolveAccounts(fileData: Data?, home: URL, isExecutable: (String) -> Bool,
 
 /// Reads accounts.json (if any) and applies its CLI overrides to the locator.
 /// May ask the login shell for a CLI path, so it runs off the main thread.
-func loadAccountsConfiguration() -> AccountsConfiguration {
-    let data = try? Data(contentsOf: accountsURL)
-    let configuration = resolveAccounts(fileData: data, home: realHome,
+func loadAccountsConfiguration(from url: URL = accountsURL, home: URL = realHome) -> AccountsConfiguration {
+    let data = try? Data(contentsOf: url)
+    let configuration = resolveAccounts(fileData: data, home: home,
                                         isExecutable: FileManager.default.isExecutableFile(atPath:)) { name, override in
         CLILocator.shared.locate(name, override: override)
     }
@@ -222,10 +232,20 @@ struct AccountDraft: Identifiable, Equatable, Sendable {
         self.init(id: config.id, kind: config.kind, name: config.name, directory: config.directory)
     }
 
+    /// The name as it is written to accounts.json.
+    var savedName: String { String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32)) }
+
     /// Same login as a resolved account: kind and folder match (the name may differ).
     func sameLogin(as config: AccountConfig) -> Bool {
         config.id == id && config.kind == kind && config.directory == directory
     }
+}
+
+/// The list the onboarding window loaded or last saved: a save writes only what was changed since.
+struct AccountsBase {
+    var accounts: [AccountDraft] = []
+    /// false: the accounts were auto-detected, accounts.json does not list them.
+    var fromFile = false
 }
 
 /// "~/x" for paths inside `home`, the path itself otherwise.
@@ -343,46 +363,117 @@ func discoverLogins(kind: AccountKind, home: URL, limit: Int = 8, fileManager: F
     return found
 }
 
-/// New accounts.json content for `drafts`. A top-level "cli" block and any other top-level keys
-/// of `existing` are kept, and so are unknown keys inside an existing entry with the same id.
-/// Folders inside `home` are written as "~/...".
-func accountsFileData(drafts: [AccountDraft], existing: Data?, home: URL) throws -> Data {
-    var object = existing.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
-    var previous: [String: [String: Any]] = [:]
-    for item in object["accounts"] as? [Any] ?? [] {
-        if let entry = item as? [String: Any], let id = entry["id"] as? String, previous[id] == nil { previous[id] = entry }
-    }
-    object["accounts"] = drafts.map { draft -> [String: Any] in
-        var entry = previous[draft.id] ?? [:]
-        entry["id"] = draft.id
-        entry["type"] = draft.kind.rawValue
-        let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        entry["name"] = name.isEmpty ? nil : String(name.prefix(32))
-        entry["configDir"] = nil
-        entry["home"] = nil
-        if let directory = draft.directory {
-            entry[draft.kind == .claude ? "configDir" : "home"] = displayPath(directory, home: home)
-        }
-        return entry
-    }
-    return try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+enum AccountsFileError: Error { case unreadable }
+
+/// accounts.json as it is now; nil when there is none. Throws when it exists but cannot be read.
+private func readAccountsFile(_ url: URL) throws -> Data? {
+    do { return try Data(contentsOf: url) } catch CocoaError.fileReadNoSuchFile { return nil } catch { throw AccountsFileError.unreadable }
 }
 
-/// Atomic write with mode 0600; the folder is created with 0700. A file that is not a JSON
-/// object is kept next to it as accounts.json.bak before it is replaced.
-func writeAccountsFile(drafts: [AccountDraft], to url: URL = accountsURL, home: URL = realHome) throws {
+/// accounts.json after a save in the onboarding window: `existing` with only what the user changed, from `base` to
+/// `drafts`, applied to it. Everything else stays: entries the window does not show, unknown keys inside an entry, the
+/// "cli" block, other top-level keys. Folders inside `home` are written as "~/...".
+/// `accounts`: the window's accounts as the app reads them from `data`.
+func mergedAccountsFile(drafts: [AccountDraft], base: AccountsBase, existing: Data?, home: URL) throws -> (data: Data, accounts: [AccountDraft]) {
+    func parsed(_ data: Data) -> ParsedAccountsFile? { parseAccountsFile(data, home: home, isExecutable: { _ in true }) }
+    func loginFolder(_ kind: AccountKind, _ directory: String?) -> String? {
+        kind == .codex ? codexHomeKey(directory, home: home) : directory.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+    }
+    var object = existing.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
+    let file = existing.flatMap(parsed)
+    /// Accounts of the window that came from the file; none when it has no list (any more), so all are written.
+    let listed = base.fromFile && file != nil ? base.accounts.map(\.id) : []
+    // The file's list; `id` marks the entries of the window's accounts.
+    var rows: [(id: String?, repeats: String?, entry: Any)] = (object["accounts"] as? [Any] ?? []).enumerated().map { (nil, file?.repeats[$0], $1) }
+    for id in listed { if let place = file?.places[id] { rows[place].id = id } }
+    var ids = Array((file?.places ?? [:]).keys) + drafts.map(\.id)
+    var accounts: [AccountDraft] = []
+    var added: [(id: String?, repeats: String?, entry: Any)] = []
+    for var draft in drafts {
+        let old = base.accounts.first { $0.id == draft.id }
+        let renamed = old.map { $0.savedName != draft.savedName } ?? false
+        let relocated = old.map { $0.kind != draft.kind || $0.directory != draft.directory } ?? false
+        let isListed = listed.contains(draft.id)
+        var place = isListed ? file?.places[draft.id] : nil
+        // The file may have this login under another id: added by hand meanwhile, or not readable before.
+        if place == nil, let same = file?.accounts.first(where: { account in
+            account.kind == draft.kind && loginFolder(account.kind, account.directory) == loginFolder(draft.kind, draft.directory)
+                && !listed.contains(account.id) && !accounts.contains { $0.id == account.id }
+        }) {
+            draft.id = same.id
+            place = file?.places[same.id]
+        }
+        // Deleted from the file by hand: it only comes back when it was changed here.
+        if place == nil, isListed, !renamed, !relocated { continue }
+        if place == nil, !isListed, file?.places[draft.id] != nil {
+            draft.id = nextAccountID(kind: draft.kind, existing: ids)
+            ids.append(draft.id)
+        }
+        var entry = place.flatMap { rows[$0].entry as? [String: Any] } ?? ["id": draft.id]
+        if place == nil || renamed { entry["name"] = draft.savedName.isEmpty ? nil : draft.savedName }
+        if place == nil || relocated {
+            entry["type"] = draft.kind.rawValue
+            entry[draft.kind == .claude ? "configDir" : "home"] = draft.directory.map { displayPath($0, home: home) }
+        }
+        if let place { rows[place].id = draft.id; rows[place].entry = entry } else { added.append((draft.id, nil, entry)) }
+        accounts.append(draft)
+    }
+    // New accounts go right behind the window's others, before the entries past the first `maxAccounts`.
+    rows.insert(contentsOf: added, at: (rows.lastIndex { $0.id != nil } ?? rows.count - 1) + 1)
+    rows.removeAll { row in row.id != nil && !accounts.contains { $0.id == row.id } }
+    let kept = base.accounts.map(\.id).filter { id in drafts.contains { $0.id == id } }
+    if drafts.map(\.id) != kept + drafts.map(\.id).filter({ !kept.contains($0) }) {
+        // A card was moved: the accounts take the window's order, within the places they have.
+        let ordered = accounts.compactMap { account in rows.first { $0.id == account.id } }
+        for (place, row) in zip(rows.indices.filter { rows[$0].id != nil }, ordered) { rows[place] = row }
+        // An entry dropped as a repeat stays behind the account it repeats: in front of it, it would take over.
+        for account in accounts {
+            while let place = rows.firstIndex(where: { $0.id == account.id }),
+                  let early = rows[..<place].lastIndex(where: { $0.id == nil && $0.repeats == account.id }) {
+                rows.insert(rows.remove(at: early), at: place)
+            }
+        }
+    }
+    object["accounts"] = rows.map(\.entry)
+    let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    // An entry without a name goes by one that depends on its neighbours; a name being typed or cleared stays as it is.
+    let read = parsed(data)?.accounts ?? []
+    return (data, rows.compactMap { row in accounts.first { $0.id == row.id } }.map { draft in
+        guard var account = read.first(where: { $0.id == draft.id }).map(AccountDraft.init) else { return draft }
+        if draft.savedName.isEmpty || draft.savedName == account.name { account.name = draft.name }
+        return account
+    })
+}
+
+/// accounts.json content with `drafts` added to `existing`.
+func accountsFileData(drafts: [AccountDraft], existing: Data?, home: URL) throws -> Data {
+    try mergedAccountsFile(drafts: drafts, base: AccountsBase(), existing: existing, home: home).data
+}
+
+/// Writes what the user changed in the onboarding window since `base` into accounts.json as it is now, and returns the
+/// new base. A file that needs no change is not touched. Atomic write with mode 0600; the folder is created with 0700.
+/// A file without a list of accounts is kept next to it as accounts.json.bak before it is replaced.
+@discardableResult
+func writeAccountsFile(drafts: [AccountDraft], base: AccountsBase = AccountsBase(), to url: URL = accountsURL,
+                       home: URL = realHome) throws -> AccountsBase {
     let manager = FileManager.default
+    let existing = try readAccountsFile(url)
+    if existing != nil, drafts == base.accounts { return base }
+    let (data, accounts) = try mergedAccountsFile(drafts: drafts, base: base, existing: existing, home: home)
+    let saved = AccountsBase(accounts: accounts, fromFile: true)
+    let unchanged = try data == accountsFileData(drafts: [], existing: existing, home: home)
+    if unchanged || accounts.isEmpty { return saved }
     try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
                                 attributes: [.posixPermissions: 0o700])
-    let existing = try? Data(contentsOf: url)
-    if let existing, !existing.isEmpty, (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any] == nil {
+    let object = existing.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+    if let existing, !existing.isEmpty, object.map({ $0["accounts"] != nil && !($0["accounts"] is [Any]) }) ?? true {
         let backup = url.appendingPathExtension("bak")
-        try? existing.write(to: backup, options: .atomic)
+        try existing.write(to: backup, options: .atomic)
         try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
     }
-    let data = try accountsFileData(drafts: drafts, existing: existing, home: home)
     try data.write(to: url, options: .atomic)
     try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    return saved
 }
 
 // MARK: - Terminal scripts (onboarding)

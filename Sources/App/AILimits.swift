@@ -1036,6 +1036,7 @@ private let legacySlots = [AccountSlot(id: "codex", kind: .codex, name: "Codex")
     try runClaudeSessionSelfTest()
     try withLanguage(.en) { try runIdentitySelfTest() }
     try runOnboardingSelfTest()
+    try runAccountsSaveSelfTest()
     try runAnalyticsSelfTest()
 }
 
@@ -1210,7 +1211,8 @@ private func runOnboardingSelfTest() throws {
                   AccountDraft(id: "claude-1", kind: .claude, name: "  Personal ", directory: nil),
                   AccountDraft(id: "claude-2", kind: .claude, name: "Work", directory: home.appendingPathComponent(".claude-work").path),
                   AccountDraft(id: "claude-3", kind: .claude, name: "", directory: "/Volumes/x/claude")]
-    let written = try accountsFileData(drafts: drafts, existing: Data(existing.utf8), home: home)
+    let known = parseAccountsFile(Data(existing.utf8), home: home, isExecutable: { _ in true })?.accounts.map(AccountDraft.init) ?? []
+    let written = try mergedAccountsFile(drafts: drafts, base: AccountsBase(accounts: known, fromFile: true), existing: Data(existing.utf8), home: home).data
     let object = try JSONSerialization.jsonObject(with: written) as? [String: Any] ?? [:]
     let entries = object["accounts"] as? [[String: Any]] ?? []
     try expect((object["cli"] as? [String: String]) == ["claude": "/opt/tools/claude"]
@@ -1392,6 +1394,313 @@ private func runOnboardingSelfTest() throws {
                    == terminalCommand(task: .claudeTrust, directory: nil, probeFolder: probe, home: home)
                && terminalCommand(task: .claudeSetup, directory: "/Users/x/.claude-work", probeFolder: probe, home: home)
                    == terminalCommand(task: .claudeTrust, directory: "/Users/x/.claude-work", probeFolder: probe, home: home), 366)
+}
+
+/// Saving in the setup window: only what the user changed there reaches accounts.json, the rest of the file stays.
+/// Runs through the window's model on a file and a home folder of its own; the app's real files are never touched.
+@MainActor private func runAccountsSaveSelfTest() throws {
+    let manager = FileManager.default
+    let temp = manager.temporaryDirectory.appendingPathComponent("ai-limits-selftest-\(UUID().uuidString)")
+    let home = temp.appendingPathComponent("home")
+    let support = temp.appendingPathComponent("Support")
+    let file = support.appendingPathComponent("accounts.json")
+    let backup = file.appendingPathExtension("bak")
+    // One extra login folder, for the window to find and offer.
+    try manager.createDirectory(at: home.appendingPathComponent(".claude-new"), withIntermediateDirectories: true)
+    defer { try? manager.removeItem(at: temp) }
+    try Data("{}".utf8).write(to: home.appendingPathComponent(".claude-new/.claude.json"))
+
+    func mode(_ url: URL) -> Int { ((try? manager.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber)?.intValue ?? -1 }
+    func text(_ url: URL) -> String? { try? String(contentsOf: url, encoding: .utf8) }
+    /// The file as somebody wrote it by hand (readable by others, no backup next to it).
+    func put(_ content: String) throws {
+        try? manager.removeItem(at: file)
+        try? manager.removeItem(at: backup)
+        try manager.createDirectory(at: support, withIntermediateDirectories: true)
+        try Data(content.utf8).write(to: file)
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+    }
+    func json(_ entries: [String], _ rest: String = "") -> String { "{\"accounts\": [\n  " + entries.joined(separator: ",\n  ") + "]" + rest + "}\n" }
+    /// The file holds exactly this JSON, whatever its key order and white space.
+    func holds(_ expected: String) -> Bool {
+        guard let data = try? Data(contentsOf: file), let object = (try? JSONSerialization.jsonObject(with: data)) as? NSObject else { return false }
+        return object.isEqual(try? JSONSerialization.jsonObject(with: Data(expected.utf8)))
+    }
+    /// What the app makes of the file; both CLIs count as installed.
+    func resolved() -> AccountsConfiguration {
+        resolveAccounts(fileData: try? Data(contentsOf: file), home: home, isExecutable: { _ in false }) { name, _ in "/opt/bin/\(name)" }
+    }
+    var reloads = 0
+    /// The setup window opened on its Accounts step, used and closed. nil: the app has no list of its own yet.
+    func useWindow(_ configuration: AccountsConfiguration?, _ use: (OnboardingModel) throws -> Void) rethrows {
+        let services = OnboardingServices(
+            configuration: { configuration }, state: { _ in AccountCheckState() }, recheck: { _ in }, saved: { reloads += 1 },
+            launchAtLogin: { .off }, setLaunchAtLogin: { _ in }, panelVisible: { true }, setPanelVisible: { _ in }, close: {})
+        let model = OnboardingModel(services: services, step: .accounts, home: home, probeFolder: temp.path, accountsFile: file)
+        model.start()
+        defer { model.stop() }
+        try use(model)
+    }
+    /// The Continue button, then Back to the cards.
+    func pressContinue(_ model: OnboardingModel) {
+        guard model.step == .accounts else { return }
+        model.goForward()
+        model.goBack()
+    }
+    let codex = #"{"id": "codex", "type": "codex", "note": "keep"}"#
+    let main = #"{"id": "claude-1", "type": "claude", "name": "Main", "color": "red"}"#
+    let team = #"{"id": "claude-2", "type": "claude", "name": "Team", "configDir": "~/.claude-team"}"#
+    let found = #""type": "claude", "name": "Claude New", "configDir": "~/.claude-new"}"#
+
+    // An entry with a mistake, folder path included, survives Continue (without edits nothing is written at all) and
+    // an edit of its neighbour, which changes that one field: no name appears in an entry that has none.
+    let mistake = json([codex, #"{"id": "claude-3", "type": "cluade", "name": "Work", "configDir": "~/.claude-work"}"#, main, #""junk""#],
+                       #", "cli": {"claude": "~/bin/claude"}, "future": [1, 2.5, null, {"a": "b"}]"#)
+    try put(mistake)
+    try useWindow(resolved()) { model in
+        pressContinue(model)
+        try expect(text(file) == mistake && mode(file) == 0o644 && text(backup) == nil && model.notice == nil, 4400)
+        model.rename("claude-1", to: " Personal ")
+        pressContinue(model)
+        try expect(holds(mistake.replacingOccurrences(of: "Main", with: "Personal")) && mode(file) == 0o600 && text(backup) == nil
+                   && resolved().warning != nil && model.notice == nil, 4401)
+    }
+
+    // Entries past the first 8 stay. A login added after a removal goes right behind the accounts of the window, where
+    // the app shows it.
+    let ten = (1...10).map { #"{"id": "c\#($0)", "type": "claude", "configDir": "~/.claude-c\#($0)"}"# }
+    try put(json(ten))
+    try useWindow(resolved()) { model in
+        pressContinue(model)
+        try expect(text(file) == json(ten) && !model.canAdd, 4402)
+        model.remove("c3")
+        try expect(holds(json(ten.filter { !$0.contains("\"c3\"") })) && model.canAdd, 4403)
+        try model.suggestions.first.map(model.addSuggestion) ?? expect(false, 4404)
+        try expect(holds(json(ten[0..<2] + ten[3..<8] + [#"{"id": "claude-1", "# + found] + ten[8...]))
+                   && resolved().ids == ["c1", "c2", "c4", "c5", "c6", "c7", "c8", "claude-1"], 4404)
+    }
+
+    // The file is edited by hand while the window is open: Continue leaves it alone, and an edit in the window adds only
+    // itself to it.
+    try put(json([codex, main, team]))
+    try useWindow(resolved()) { model in
+        let byHand = json([main.replacingOccurrences(of: "Main", with: "By hand"), #"{"id": "hand", "type": "claude", "configDir": "~/.claude-hand"}"#,
+                           codex.replacingOccurrences(of: "}", with: #", "home": "~/.codex-hand"}"#), team], #", "cli": {"codex": "~/bin/codex"}"#)
+        try put(byHand)
+        pressContinue(model)
+        try expect(text(file) == byHand && mode(file) == 0o644, 4405)
+        model.rename("claude-2", to: "Crew")
+        pressContinue(model)
+        try expect(holds(byHand.replacingOccurrences(of: "Team", with: "Crew")), 4406)
+    }
+
+    // A file that cannot be read is never replaced, and the window says why nothing was saved. The user follows that
+    // advice: the accounts on screen are then compared with the file, and a login it already has is not added twice.
+    let mine = #"{"id": "codex", "type": "codex", "name": "Mine"}"#
+    let work = #"{"id": "claude-2", "type": "claude", "name": "Work", "configDir": "~/.claude-work"}"#
+    func refused(_ model: OnboardingModel, _ code: Int) throws {
+        let reloadsBefore = reloads
+        withLanguage(.en) { pressContinue(model) }
+        try expect(model.notice == "accounts.json can't be read, so nothing was saved. Check the file's permissions.", code)
+        withLanguage(.ru) { pressContinue(model) }
+        try expect(model.notice == "accounts.json не читается, поэтому ничего не сохранено. Проверьте права на файл."
+                   && reloads == reloadsBefore && text(backup) == nil, code)
+        try expect(withLanguage(.ru) { model.finishTitle } == "Аккаунты не сохранены" && withLanguage(.en) { model.finishTitle } == "Accounts not saved", code)
+    }
+    // Root reads a file whatever its mode, so there only the second way of being unreadable is left.
+    if geteuid() == 0 {
+        print("NOTE: self-test checks 4407 and 4408 need a user other than root (mode 000 does not stop root) and were not run.")
+    } else {
+        try put(json([mine, work]))
+        try manager.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+        try useWindow(resolved()) { model in
+            try refused(model, 4407)
+            try model.suggestions.first.map(model.addSuggestion) ?? expect(false, 4407)
+            try refused(model, 4407)
+            try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+            try expect(text(file) == json([mine, work]), 4407)
+            pressContinue(model)
+            try expect(holds(json([mine, #"{"id": "claude-1", "type": "claude", "name": "Claude"}"#, #"{"id": "claude-3", "# + found, work]))
+                       && model.notice == nil && model.drafts.map(\.id) == ["codex", "claude-1", "claude-3"], 4408)
+            try expect(withLanguage(.en) { model.finishTitle } == "Accounts saved", 4408)
+        }
+    }
+    try? manager.removeItem(at: file)
+    try manager.createDirectory(at: file.appendingPathComponent("inside"), withIntermediateDirectories: true)
+    try useWindow(resolved()) { model in
+        try refused(model, 4409)
+        try expect(manager.fileExists(atPath: file.appendingPathComponent("inside").path), 4409)
+    }
+
+    // The app has no list yet and the window is still looking the CLIs up: nothing can be added, so an early click never
+    // becomes the only account. Then the window reads the file it was given.
+    try? manager.removeItem(at: support)
+    try useWindow(nil) { model in
+        model.beginAdd(.claude)
+        model.beginAdd(.codex)
+        pressContinue(model)
+        try expect(!model.canAdd && model.drafts.isEmpty && model.addForm == nil && !manager.fileExists(atPath: file.path), 4410)
+        // With the paths given nothing is looked for: a self-test must not start the user's login shell.
+        let given = json([codex, main], #", "cli": {"claude": "/usr/bin/true", "codex": "/usr/bin/true"}"#)
+        try put(given)
+        let deadline = Date().addingTimeInterval(10)
+        while model.drafts.isEmpty && Date() < deadline { _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+        try expect(model.canAdd && model.drafts.map(\.id) == ["codex", "claude-1"] && text(file) == given, 4411)
+    }
+    CLILocator.shared.setOverrides([:])  // As before: loading the list sets them from the file.
+    // No file: Continue creates it with every account on screen, found and added ones.
+    let detected = [#"{"id": "codex", "type": "codex", "name": "Codex"}"#, #"{"id": "claude-1", "type": "claude", "name": "Claude"}"#]
+    try? manager.removeItem(at: support)
+    try useWindow(resolved()) { model in
+        pressContinue(model)
+        try expect(holds(json(detected)) && mode(file) == 0o600 && mode(support) == 0o700, 4412)
+        try manager.removeItem(at: file)
+        try model.suggestions.first.map(model.addSuggestion) ?? expect(false, 4413)
+        try expect(holds(json(detected + [#"{"id": "claude-2", "# + found])), 4413)
+        // The same when the file is deleted while the window is open.
+        try manager.removeItem(at: file)
+        pressContinue(model)
+        try expect(holds(json(detected + [#"{"id": "claude-2", "# + found])), 4414)
+    }
+
+    // Order: the accounts of the window trade places, everything else keeps its own. Only an entry the app skips for its
+    // repeated id or Codex folder stays behind the account it repeats: in front of it, it would take over.
+    let twin = #"{"id": "claude-1", "type": "claude", "name": "Twin", "configDir": "~/.claude-twin"}"#
+    let codexTwin = #"{"id": "codex-2", "type": "codex", "name": "Twin"}"#
+    try put(json([codex, #""junk""#, codexTwin, main, twin, team]))
+    try useWindow(resolved()) { model in
+        model.move("claude-2", by: -1)
+        model.move("claude-2", by: -1)
+        try expect(holds(json([team, #""junk""#, codex, codexTwin, main, twin])) && resolved().accounts.map(\.name) == ["Team", "Codex", "Main"], 4415)
+    }
+    // An order changed by hand stays when no card was moved; a removal drops one entry, not the second one with its id.
+    try put(json([codex, main, team]))
+    try useWindow(resolved()) { model in
+        try put(json([team, main, twin, codex]))
+        model.rename("codex", to: "Mine")
+        pressContinue(model)
+        try expect(holds(json([team, main, twin, codex.replacingOccurrences(of: "}", with: #", "name": "Mine"}"#)])), 4416)
+        model.remove("claude-1")
+        try expect(holds(json([team, twin, codex.replacingOccurrences(of: "}", with: #", "name": "Mine"}"#)])), 4417)
+    }
+    // An account deleted by hand does not come back, unless it was changed in the window.
+    try put(json([codex, main, team]))
+    try useWindow(resolved()) { model in
+        try put(json([codex]))
+        model.rename("claude-2", to: "Crew")
+        pressContinue(model)
+        try expect(holds(json([codex, team.replacingOccurrences(of: "Team", with: "Crew")])), 4418)
+    }
+
+    // A changed folder changes nothing else (cards have no control for it, so it is set directly), and the name given by
+    // hand meanwhile stays.
+    try put(json([codex, team]))
+    try useWindow(resolved()) { model in
+        try put(json([codex, team.replacingOccurrences(of: "Team", with: "By hand")]))
+        model.drafts[0].directory = home.appendingPathComponent(".codex-new").path
+        model.drafts[1].directory = home.appendingPathComponent(".claude-new").path
+        pressContinue(model)
+        try expect(holds(json([codex.replacingOccurrences(of: "}", with: #", "home": "~/.codex-new"}"#),
+                               team.replacingOccurrences(of: "Team", with: "By hand").replacingOccurrences(of: "-team", with: "-new")]))
+                   && model.drafts.map(\.name) == ["Codex", "By hand"], 4419)
+    }
+    // An entry that by hand got a mistake or went past the first 8 meanwhile is still the entry of its card.
+    try put(json([codex, main, team]))
+    try useWindow(resolved()) { model in
+        let slip = main.replacingOccurrences(of: #""type": "claude""#, with: #""type": "cluade""#)
+        try put(json([codex, slip] + ten[..<8] + [team]))
+        model.rename("claude-1", to: "Personal")
+        model.rename("claude-2", to: "Crew")
+        pressContinue(model)
+        try expect(holds(json([codex, slip.replacingOccurrences(of: "Main", with: "Personal")] + ten[..<8]
+                              + [team.replacingOccurrences(of: "Team", with: "Crew")])) && model.drafts.count == 3, 4420)
+        model.remove("claude-1")
+        model.remove("claude-2")
+        try expect(holds(json([codex] + ten[..<8])), 4421)
+    }
+    // A login added by hand and in the window is one account, the one in the file.
+    try put(json([main]))
+    try useWindow(resolved()) { model in
+        let byHand = json([main, #"{"id": "hand", "# + found.replacingOccurrences(of: "Claude New", with: "By hand")])
+        try put(byHand)
+        try model.suggestions.first.map(model.addSuggestion) ?? expect(false, 4422)
+        try expect(text(file) == byHand && model.drafts.map(\.name) == ["Main", "By hand"], 4422)
+    }
+    // An entry without a name gets none, and its card shows the name the app now gives it. A cleared name leaves the
+    // entry, and the field stays empty: somebody may be about to type.
+    let plain = #"{"id": "claude-1", "type": "claude"}"#
+    try put(json([codex, plain]))
+    try useWindow(resolved()) { model in
+        try expect(model.drafts.map(\.name) == ["Codex", "Claude"], 4423)
+        try model.suggestions.first.map(model.addSuggestion) ?? expect(false, 4423)
+        try expect(holds(json([codex, plain, #"{"id": "claude-2", "# + found])) && model.drafts.map(\.name) == ["Codex", "Claude 1", "Claude New"]
+                   && resolved().accounts.map(\.name) == model.drafts.map(\.name), 4423)
+        model.rename("claude-2", to: " ")
+        pressContinue(model)
+        try expect(holds(json([codex, plain, #"{"id": "claude-2", "# + found.replacingOccurrences(of: #""name": "Claude New", "#, with: "")]))
+                   && model.drafts.map(\.name) == ["Codex", "Claude 1", " "], 4424)
+    }
+
+    // A new id differs from every id in the file, also in entries the window does not show.
+    let wrong = [#"{"id": "claude-1", "type": "claude", "configDir": "relative"}"#, #"{"id": "claude-3", "type": "gemini"}"#]
+    try put(json(wrong + [team]))
+    try useWindow(resolved()) { model in
+        model.beginAdd(.claude)
+        try model.suggestions.first.map(model.addSuggestion) ?? expect(false, 4425)
+        try expect(holds(json(wrong + [team, #"{"id": "claude-4", "type": "claude", "name": "Claude"}"#, #"{"id": "claude-5", "# + found]))
+                   && model.drafts.map(\.id) == ["claude-2", "claude-4", "claude-5"], 4425)
+    }
+    // Nothing in the file is usable and the window shows the found accounts: Continue leaves the file alone, an edit
+    // adds them all behind the entries that are there.
+    try put(json(wrong))
+    try useWindow(resolved()) { model in
+        pressContinue(model)
+        try expect(text(file) == json(wrong) && mode(file) == 0o644, 4426)
+        model.rename("codex", to: "Mine")
+        pressContinue(model)
+        try expect(holds(json(wrong + [mine, #"{"id": "claude-2", "type": "claude", "name": "Claude"}"#]))
+                   && model.drafts.map(\.id) == ["codex", "claude-2"], 4427)
+    }
+
+    // No list in the file: the old content is kept as accounts.json.bak, other top-level keys stay; without that copy
+    // nothing is replaced. Continue alone does not touch such a file either.
+    for (content, rest) in [("{\"accounts\": [", ""), (#"{"accounts": {"codex": {}}, "cli": {"codex": "~/bin/codex"}}"#, #", "cli": {"codex": "~/bin/codex"}"#)] {
+        try put(content)
+        try useWindow(resolved()) { model in
+            pressContinue(model)
+            try expect(text(file) == content && text(backup) == nil, 4428)
+            try put(content)
+            try manager.createDirectory(at: backup, withIntermediateDirectories: true)
+            model.rename("claude-1", to: "Main")
+            withLanguage(.en) { pressContinue(model) }
+            try expect(text(file) == content && mode(file) == 0o644 && model.notice == "Could not save accounts.json.", 4429)
+            try manager.removeItem(at: backup)
+            pressContinue(model)
+            try expect(holds(json([detected[0], #"{"id": "claude-1", "type": "claude", "name": "Main"}"#], rest)) && mode(file) == 0o600
+                       && text(backup) == content && mode(backup) == 0o600 && model.notice == nil, 4430)
+        }
+    }
+    // Broken by hand while the window is open: the next edit writes every account on screen.
+    try put(json([codex, main, team]))
+    try useWindow(resolved()) { model in
+        try put("{\"accounts\": [")
+        pressContinue(model)
+        try expect(text(file) == "{\"accounts\": [" && text(backup) == nil, 4431)
+        model.move("claude-1", by: -1)
+        try expect(resolved().accounts.map(\.name) == ["Main", "Codex", "Team"] && text(backup) == "{\"accounts\": [", 4431)
+    }
+
+    // An edit taken back is no edit, and a space at the end of a name is not one either. The last account is not removed
+    // from the file: without a list the app would detect it again.
+    try put(json([main]))
+    try useWindow(resolved()) { model in
+        model.rename("claude-1", to: "Else")
+        model.rename("claude-1", to: "Main ")
+        pressContinue(model)
+        model.remove("claude-1")
+        pressContinue(model)
+        try expect(text(file) == json([main]) && mode(file) == 0o644, 4432)
+    }
 }
 
 /// Fetch errors carry a typed reason; the UI maps it to fixed hints in both languages.
@@ -2280,7 +2589,7 @@ private func runCheck() -> Bool {
                 print("PASS: Codex windows classified by duration; model windows and payment anchors survive publishing; payment dates recur monthly.")
                 print("PASS: accounts.json parsed (defaults, duplicate/bad ids, several codex homes but one default, at most 8, bad paths, unparseable -> warning + detection); log roots derived per home; reset zones parsed for any IANA name; fetch failures map to fixed en/ru hints; login-shell misses expire after 5 min.")
                 print("PASS: login emails and plans from account/read and the Claude profile (api-key and missing accounts ignored), plan names, masking, same-login pairs (never the default login), emails never published; widget layouts for 5-8 accounts; AI_LIMITS_DATA_DIR; Claude cadence for 8 accounts; at most two Codex checks at a time.")
-                print("PASS: onboarding writes accounts.json keeping cli/unknown keys and ids (0600, folder 0700, broken file backed up); finds extra Claude logins by folder name and .claude.json presence only; Terminal scripts quote paths with spaces and quotes; slugs, ids and folder names.")
+                print("PASS: onboarding writes accounts.json keeping cli/unknown keys and ids (0600, folder 0700, broken file backed up); saves only what was changed in the window, an unreadable file is not replaced; finds extra Claude logins by folder name and .claude.json presence only; Terminal scripts quote paths with spaces and quotes; slugs, ids and folder names.")
                 print("PASS: pace math, history sampling and pruning, price prefixes, compact numbers in English and Russian, Codex plan; usage days follow DST; log scanner dedupes, skips synthetic, joins chunk-split lines, resumes and rescans shrunk files.")
                 print("PASS: pricing pages parsed by header names (<sup>, link in parentheses, two Haiku 5.5 tiers, later fast/batch tables ignored, 4-column OpenAI table); validation rejects; layers user > downloaded > built-in; prefix lookup; 1-hour cache write cost; 24 h refresh throttle.")
                 return
