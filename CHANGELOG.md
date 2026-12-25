@@ -8,6 +8,7 @@
 - Percentages that Claude Code marks as "last-known usage" are no longer taken as fresh.
 - After a restart the last published numbers are reused only when `accounts.json` has not changed since.
 - A Claude reset date that names the year ("Jan 1, 2027 at 5am") or has a comma before the time ("Dec 1, 11am") is read correctly.
+- A Claude check ends as soon as `/usage` shows fresh numbers: about 3 seconds instead of 17. Claude Code reads the last seven days of its logs while that screen is open, so on a busy profile every check read 8 to 16 GB; now it is up to about 2 GB. Your hooks, plugins and MCP servers are no longer started for a check, and Claude Code is given time to quit by itself.
 
 ## 1.5.0 - login emails, 8 accounts
 

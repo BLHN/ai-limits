@@ -23,7 +23,7 @@ func codexChecksToStart(due: [String], running: Int, limit: Int = maxConcurrentC
 }
 
 /// How long after its last check a Claude account is due again. Claude checks run one at a
-/// time and take about 15 s each, so with many accounts the cadence stretches to leave the
+/// time and take up to about 15 s each, so with many accounts the cadence stretches to leave the
 /// sequence a short idle gap: 2 minutes for up to 6 accounts, 2.5 minutes for 8.
 func claudeCheckInterval(accountCount: Int) -> TimeInterval {
     max(120, Double(accountCount) * 15 + 30)
@@ -1033,6 +1033,7 @@ private let legacySlots = [AccountSlot(id: "codex", kind: .codex, name: "Codex")
     // accounts.json problems are matched as English text; the Russian wording is checked in 330.
     try withLanguage(.en) { try runAccountsSelfTest() }
     try runFetchFailureSelfTest()
+    try runClaudeSessionSelfTest()
     try withLanguage(.en) { try runIdentitySelfTest() }
     try runOnboardingSelfTest()
     try runAnalyticsSelfTest()
@@ -1559,6 +1560,114 @@ private func runFetchFailureSelfTest() throws {
     let expired = locator.shellLocate("tool", now: start.addingTimeInterval(301))
     let cachedHit = locator.shellLocate("tool", now: start.addingTimeInterval(10_000))
     try expect(first == nil && cachedMiss == nil && expired == "/opt/x/bin/tool" && cachedHit == "/opt/x/bin/tool" && calls == 2, 345)
+}
+
+/// A stand-in for a CLI: a shell script in the test's own folder.
+private func makeFakeCLI(_ name: String, in folder: URL, script: String) throws -> String {
+    let file = folder.appendingPathComponent(name)
+    try Data(script.utf8).write(to: file)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+    return file.path
+}
+
+/// Whole `claude /usage` sessions against a stand-in that paints like Claude Code 2.1.332: the numbers of an
+/// earlier reading (11%) with a refresh line below them, then the server's (42%), a spinner all the while.
+private func runClaudeSessionSelfTest() throws {
+    let manager = FileManager.default
+    let temp = manager.temporaryDirectory.appendingPathComponent("ai-limits-selftest-\(UUID().uuidString)")
+    try manager.createDirectory(at: temp, withIntermediateDirectories: true)
+    defer { try? manager.removeItem(at: temp) }
+    let binary = try makeFakeCLI("claude", in: temp, script: """
+    #!/bin/sh
+    # REFRESH: seconds until the server answers, by the clock: on a busy Mac a "sleep 0.1" can take a second.
+    # LINE: the refresh line, if this version has one. AFTER: what replaces it. PAUSE: seconds between the two
+    # halves of a frame. Asked to quit, it prints more than a terminal holds unread before it can finish.
+    if [ "$1" = auth ]; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
+    echo $$ > "$PID_FILE"
+    answered=
+    frame() {
+        used=11; line=$LINE
+        if [ $SECONDS -ge $REFRESH ]; then used=42; line=$AFTER; fi
+        printf '\\033[H\\033[2KCurrent session\\r\\n\\033[2K%s%% used\\r\\n\\033[2KResets 3pm (UTC)\\r\\n' $used
+        printf '\\033[2KCurrent week (all models)\\r\\n\\033[2K%s%% used\\r\\n\\033[2KResets 5pm (UTC)\\r\\n' $used
+        sleep $PAUSE
+        printf '\\033[2K%s\\r\\n\\033[2KEsc to close' "$line"
+    }
+    finish() {
+        n=0
+        while [ $n -lt 300 ]; do printf '%0100d\\r\\n' 0; n=$((n + 1)); done
+        echo done > "$PID_FILE.finished"
+        exit 0
+    }
+    trap frame WINCH
+    trap finish TERM
+    frame
+    while [ $SECONDS -lt 90 ]; do
+        sleep 0.1
+        if [ -z "$answered" ] && [ $SECONDS -ge $REFRESH ]; then answered=1; printf '\\033[2;1H42\\033[5;1H42\\033[7;1H\\033[2K%s' "$AFTER"; fi
+        printf '\\033[8;20H*'
+    done
+    """)
+    struct Outcome { var used: Double?; var reason: FetchFailure?; var seconds: TimeInterval; var closed: Bool; var finished: Bool }
+    func session(_ name: String, refresh: Int, line: String, after: String = "", pause: String = "0",
+                 limits: (TimeInterval, TimeInterval) = (60, 5)) -> Outcome {
+        let pidFile = temp.appendingPathComponent(name)
+        let environment = ["PATH": "/usr/bin:/bin", "PID_FILE": pidFile.path, "REFRESH": String(refresh),
+                           "LINE": line, "AFTER": after, "PAUSE": pause]
+        var outcome = Outcome(seconds: 0, closed: false, finished: false)
+        let started = Date()
+        do {
+            let usage = try readClaudeUsage(binary: binary, environment: environment, directory: temp,
+                                            warmupLimit: limits.0, repaintLimit: limits.1).usage
+            outcome.used = usage.primary?.usedPercent == usage.secondary?.usedPercent ? usage.primary?.usedPercent : nil
+        } catch { outcome.reason = fetchFailure(of: error) }
+        outcome.seconds = Date().timeIntervalSince(started)
+        let pid = (try? String(contentsOf: pidFile, encoding: .utf8)).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        outcome.closed = pid.map { kill($0, 0) != 0 } ?? false
+        outcome.finished = manager.fileExists(atPath: pidFile.path + ".finished")
+        return outcome
+    }
+    let runs: [() -> Outcome] = [
+        { session("fresh", refresh: 2, line: "Refreshing usage\u{2026}") },
+        { session("failed", refresh: 2, line: "Refreshing usage\u{2026}", after: "Showing last-known usage (couldn't refresh)") },
+        { session("stuck", refresh: 1000, line: "Refreshing usage\u{2026}", pause: "0.2", limits: (2, 1)) },
+        { session("unmarked", refresh: 2, line: "", limits: (4, 2)) }
+    ]
+    var outcomes = [Outcome?](repeating: nil, count: runs.count)
+    let lock = NSLock()
+    DispatchQueue.concurrentPerform(iterations: runs.count) { index in
+        let outcome = runs[index]()
+        lock.lock(); outcomes[index] = outcome; lock.unlock()
+    }
+    let (fresh, failed, stuck, unmarked) = (outcomes[0]!, outcomes[1]!, outcomes[2]!, outcomes[3]!)
+    // Only these three are set for the CLI; whatever CLAUDE*/ANTHROPIC* the app itself was started with is dropped.
+    let inherited = ["CLAUDE_CONFIG_DIR": "/Users/tester/.claude-other", "ANTHROPIC_BASE_URL": "https://example.invalid"]
+    let before = ProcessInfo.processInfo.environment
+    for (key, value) in inherited { setenv(key, value, 1) }
+    let byDefault = claudeEnvironment(AccountConfig(id: "claude", kind: .claude, name: "Claude", directory: nil), binary: binary)
+    let separate = claudeEnvironment(AccountConfig(id: "work", kind: .claude, name: "Work", directory: "/Users/tester/.claude-work"), binary: binary)
+    for key in inherited.keys { if let value = before[key] { setenv(key, value, 1) } else { unsetenv(key) } }
+    try expect(byDefault.filter { $0.key.hasPrefix("CLAUDE") || $0.key.hasPrefix("ANTHROPIC") } == ["CLAUDE_CODE_SAFE_MODE": "1"]
+               && separate["CLAUDE_CONFIG_DIR"] == "/Users/tester/.claude-work" && separate["CLAUDE_CODE_SAFE_MODE"] == "1"
+               && byDefault["TERM"] == "xterm-256color", 4506)
+    // A whole frame decides: numbers, then either the refresh line or nothing, then the key hint.
+    let numbers = "Current session\n12% used\nResets 5am (UTC)\nCurrent week (all models)\n30% used\n"
+    try expect(claudeUsageScreen(numbers + "Refreshing usage\u{2026}\nEsc to close") == .refreshing
+               && claudeUsageScreen(numbers + "Refreshing\u{1B}[1Cusage\u{2026}") == .refreshing
+               && claudeUsageScreen("Loadingusagedata\u{2026}\nEsctoclose") == .refreshing
+               && claudeUsageScreen(numbers) == .partial && claudeUsageScreen("esc to interrupt\n" + numbers) == .partial
+               && claudeUsageScreen("Settings\nEsc to close") == .partial && claudeUsageScreen("") == .partial
+               && claudeUsageScreen(numbers + "Usage credits\nr to retry \u{00B7} Esc to close") == .settled
+               && claudeUsageScreen("Currentsession\n12%used\nEsctoclose") == .settled, 4504)
+    // The CLI is closed as soon as the refresh is over: it keeps reading the profile's logs while it runs.
+    // The full wait here would be a minute.
+    try expect(fresh.used == 42 && fresh.closed && fresh.seconds < 30, 4500)
+    try expect(failed.reason == .usageUnavailable && failed.closed && failed.seconds < 30, 4501)
+    // Half a frame is no proof that the refresh line is gone, and without that line only the full wait is safe.
+    try expect(stuck.seconds >= 2 && stuck.closed, 4502)
+    try expect(unmarked.used == 42 && unmarked.seconds >= 4 && unmarked.closed, 4503)
+    // It gets to finish by itself: killed in the middle of a settings write, Claude Code leaves a temporary file behind.
+    try expect(outcomes.allSatisfy { $0?.finished == true }, 4505)
 }
 
 /// Language choice, plural forms and the English/Russian captions that have fixed widths.

@@ -477,6 +477,22 @@ struct ClaudeUsageReading {
     var isComplete: Bool { usage.primary != nil && usage.secondary?.resetsAt != nil }
 }
 
+/// What one forced repaint of the `/usage` screen shows.
+enum ClaudeUsageScreen { case partial, refreshing, settled }
+
+/// Until the server answers, `/usage` shows the numbers of an earlier reading (or none) and says so
+/// below them: "Refreshing usage…" or "Loading usage data…". Only a whole frame proves that the line is
+/// gone, so `.settled` also needs the key hint that ends the screen ("Esc to close") after the numbers.
+func claudeUsageScreen(_ raw: String) -> ClaudeUsageScreen {
+    let lines = terminalLines(raw)
+    func last(_ pattern: String) -> Int? {
+        lines.lastIndex { $0.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }
+    }
+    if last(#"refreshing\s*usage|loading\s*usage\s*data"#) != nil { return .refreshing }
+    guard let numbers = last(#"%\s*used"#), let hint = last(#"esc\s*to\s*\w"#), hint > numbers else { return .partial }
+    return .settled
+}
+
 /// Pure parser for the `/usage` screen: terminal text (escapes allowed) + now -> usage.
 /// Percentages on the screen are USED percentages.
 func parseClaudeUsage(_ raw: String, now: Date, readSeconds: TimeInterval = 0, warmup: String = "") throws -> ClaudeUsageReading {
@@ -700,6 +716,8 @@ private final class PseudoTerminalChild {
     }
 
     /// SIGTERM to the child's process group, SIGKILL after a short grace, then reap. Runs once.
+    /// The output is read to the end meanwhile: a CLI stuck on a full terminal cannot finish by itself, and
+    /// killed in the middle of a settings write Claude Code leaves a .claude.json.tmp file behind.
     func stop() {
         guard !stopped else { return }
         stopped = true
@@ -707,46 +725,75 @@ private final class PseudoTerminalChild {
         kill(target, SIGTERM)
         var status: Int32 = 0
         var reaped = false
-        let grace = Date().addingTimeInterval(1.5)
+        let grace = Date().addingTimeInterval(3)
         while Date() < grace {
             if waitpid(pid, &status, WNOHANG) == pid { reaped = true; break }
-            usleep(50_000)
+            if closed { usleep(50_000) } else if readChunk(master, until: Date().addingTimeInterval(0.05))?.isEmpty == true { closed = true }
         }
-        if !reaped {
-            kill(target, SIGKILL)
-            _ = waitpid(pid, &status, 0)
-        } else {
-            kill(target, SIGKILL)  // leftovers in the child's own group, if any
-        }
-        close(master)
+        kill(target, SIGKILL)  // the child itself when the grace is over, or leftovers in its own group
+        close(master)  // before the wait: unread output can hold up even a killed child
+        if !reaped { _ = waitpid(pid, &status, 0) }
         ChildProcesses.shared.remove(pid)
     }
 }
 
 /// Runs `claude /usage` for one Claude account in a pseudo-terminal. The first paint may show
-/// cached numbers, so the first ~10 s are discarded; a window resize then forces one full
-/// repaint with fresh values, and only those bytes are parsed.
+/// cached numbers, so only a full repaint, forced by a window resize, is parsed: the first one
+/// after the CLI has finished refreshing, or one after ~10 s when the screen does not tell.
 func fetchClaudeUsage(_ account: AccountConfig) throws -> ClaudeUsageReading {
     guard let binary = resolveCLI("claude") else { throw FetchError("Claude: claude CLI not found", reason: .cliNotFound) }
     let directory = try claudeProbeDirectory()
-    // CLAUDE_* variables are dropped, so the default login never inherits a CLAUDE_CONFIG_DIR.
+    return try readClaudeUsage(binary: binary, environment: claudeEnvironment(account, binary: binary), directory: directory)
+}
+
+/// CLAUDE_* variables are dropped, so the default login never inherits a CLAUDE_CONFIG_DIR.
+func claudeEnvironment(_ account: AccountConfig, binary: String) -> [String: String] {
     var environment = childEnvironment(removingClaudeVariables: true, executable: binary)
     environment["TERM"] = "xterm-256color"
+    // The session lasts a few seconds: the user's hooks, plugins and MCP servers would only be started
+    // to be cut off. Sign-in and settings.json "env" work as usual; older versions ignore the variable.
+    environment["CLAUDE_CODE_SAFE_MODE"] = "1"
     if let configDirectory = account.directory { environment["CLAUDE_CONFIG_DIR"] = configDirectory }
+    return environment
+}
+
+/// The session itself; the limits are parameters for the self-test only.
+func readClaudeUsage(binary: String, environment: [String: String], directory: URL,
+                     warmupLimit: TimeInterval = 10, repaintLimit: TimeInterval = 5) throws -> ClaudeUsageReading {
     let child = try PseudoTerminalChild(executable: binary, arguments: ["/usage"], environment: environment,
                                         directory: directory.path, rows: 50, columns: 160)
     defer { child.stop() }
 
+    // While this screen is open the CLI reads a week of the profile's logs, gigabytes of them, so it is
+    // closed as soon as the refresh line has come and gone.
     let warmupStarted = Date()
-    let warmup = child.read(for: 10) { _, _ in false }
+    let warmupEnd = warmupStarted.addingTimeInterval(warmupLimit)
+    var warmup = child.read(for: warmupLimit) { data, _ in claudeUsageScreen(String(decoding: data, as: UTF8.self)) == .refreshing }
+    var started = Date()
+    var fresh = Data()
+    var settled = false
+    var rows: UInt16 = 120  // tall enough for the whole screen; another size each time, or nothing is repainted
+    while !settled, !child.hasClosed, Date() < warmupEnd {
+        child.resize(rows: rows, columns: 170)
+        rows = rows == 120 ? 121 : 120
+        started = Date()
+        fresh = child.read(for: min(1, warmupEnd.timeIntervalSinceNow)) { data, _ in
+            claudeUsageScreen(String(decoding: data, as: UTF8.self)) != .partial
+        }
+        settled = claudeUsageScreen(String(decoding: fresh, as: UTF8.self)) == .settled
+        warmup.append(fresh)
+        if !settled { warmup.append(child.read(for: min(0.4, warmupEnd.timeIntervalSinceNow)) { _, _ in false }) }
+    }
     let promptHistory = Date().timeIntervalSince(warmupStarted) < 12 ? String(decoding: warmup, as: UTF8.self) : ""
     if child.hasClosed && warmup.isEmpty { throw FetchError("Claude: claude exited without output") }
 
-    child.resize(rows: 60, columns: 170)
-    let started = Date()
-    let fresh = child.read(for: 5) { data, quiet in
-        guard quiet >= 1.5, !data.isEmpty else { return false }
-        return (try? parseClaudeUsage(String(decoding: data, as: UTF8.self), now: Date()))?.isComplete ?? false
+    if !settled {
+        child.resize(rows: 60, columns: 170)
+        started = Date()
+        fresh = child.read(for: repaintLimit) { data, quiet in
+            guard quiet >= 1.5, !data.isEmpty else { return false }
+            return (try? parseClaudeUsage(String(decoding: data, as: UTF8.self), now: Date()))?.isComplete ?? false
+        }
     }
     let now = Date()
     do {
