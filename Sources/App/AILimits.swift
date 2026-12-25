@@ -907,6 +907,32 @@ private let legacySlots = [AccountSlot(id: "codex", kind: .codex, name: "Codex")
     try expect(parseClaudeReset("11:30am", zone: utc, now: yearEnd) == parsedDate("2027-01-01T11:30:00Z"), 33)
     try expect(parseClaudeReset("12am", zone: utc, now: yearEnd) == parsedDate("2027-01-01T00:00:00Z"), 34)
     try expect(parseClaudeReset("soon", zone: utc, now: yearEnd) == nil, 35)
+    // Claude Code names the year when the reset falls into another one ("Jan 1, 2027 at 5am"),
+    // and its Node builds put a comma between the date and the time.
+    try expect(parseClaudeReset("Jan 1, 2027 at 5am", zone: utc, now: yearEnd) == parsedDate("2027-01-01T05:00:00Z")
+               && parseClaudeReset("Jan1,2027at4:59am", zone: utc, now: yearEnd) == parsedDate("2027-01-01T04:59:00Z")
+               && parseClaudeReset("Jan 1, 2027, 11am", zone: utc, now: yearEnd) == parsedDate("2027-01-01T11:00:00Z")
+               && parseClaudeReset("Dec 31, 2026 at 11pm", zone: utc, now: parsedDate("2027-01-01T00:30:00Z")!)
+                   == parsedDate("2026-12-31T23:00:00Z"), 37)
+    let november = parsedDate("2026-11-28T12:00:00Z")!
+    try expect(parseClaudeReset("Dec 1, 11am", zone: utc, now: november) == parsedDate("2026-12-01T11:00:00Z")
+               && parseClaudeReset("Dec 2, 10am", zone: utc, now: november) == parsedDate("2026-12-02T10:00:00Z")
+               && parseClaudeReset("Dec 3, 12pm", zone: utc, now: november) == parsedDate("2026-12-03T12:00:00Z")
+               && parseClaudeReset("Dec 1, 20:30", zone: utc, now: november) == parsedDate("2026-12-01T20:30:00Z")
+               && parseClaudeReset("Dec 1 at 11am", zone: utc, now: november) == parsedDate("2026-12-01T11:00:00Z")
+               && parseClaudeReset("Dec 1 at 16:59", zone: utc, now: november) == parsedDate("2026-12-01T16:59:00Z")
+               && parseClaudeReset("16:59", zone: utc, now: november) == parsedDate("2026-11-28T16:59:00Z")
+               && parseClaudeReset("Dec 1, 11", zone: utc, now: november) == nil
+               && parseClaudeReset("Jan 1, 2027", zone: utc, now: november) == nil, 38)
+    let newYear = try parseClaudeUsage("""
+    Currentsession
+    3%used
+    Resets8:29pm(Asia/Tashkent)
+    Currentweek(allmodels)
+    41%used
+    ResetsJan1,2027at4:59am(Asia/Tashkent)
+    """, now: yearEnd)
+    try expect(newYear.usage.secondary?.resetsAt == "2026-12-31T23:59:00Z" && newYear.isComplete, 39)
 
     // Any IANA zone in the suffix, an abbreviation, and no suffix (the system zone, pinned above).
     func sessionReset(_ suffix: String) throws -> String? {

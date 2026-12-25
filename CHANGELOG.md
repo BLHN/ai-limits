@@ -7,6 +7,7 @@
 - Claude Code's first-run setup (theme choice) is recognized: "Finish Claude Code setup" with a Terminal session for it.
 - Percentages that Claude Code marks as "last-known usage" are no longer taken as fresh.
 - After a restart the last published numbers are reused only when `accounts.json` has not changed since.
+- A Claude reset date that names the year ("Jan 1, 2027 at 5am") or has a comma before the time ("Dec 1, 11am") is read correctly.
 
 ## 1.5.0 - login emails, 8 accounts
 

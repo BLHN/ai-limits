@@ -434,18 +434,19 @@ private func firstMatch(_ pattern: String, in text: String) -> [String?]? {
 private let monthNumbers = ["jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
                             "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12]
 
-/// "8:29am", "5am", "Nov 10 at 4:59am" (whitespace optional) in `zone`, relative to `now`.
-/// A bare time is its next occurrence; a dated reset uses the current year, or the next one
-/// when that date would be more than a day in the past.
+/// "8:29am", "5am", "Nov 10 at 4:59am", "Nov 10, 4:59am", "Jan 1, 2027 at 5am" (whitespace optional)
+/// in `zone`, relative to `now`. A bare time is its next occurrence; a date without a year is in the
+/// current year, or in the next one when it would be more than a day in the past.
 func parseClaudeReset(_ text: String, zone: TimeZone, now: Date) -> Date? {
-    let compact = text.lowercased().filter { !$0.isWhitespace && $0 != "," }
-    guard let parts = firstMatch(#"^(?:([a-z]{3})[a-z]*\.?(\d{1,2})(?:at)?)?(\d{1,2})(?::(\d{2}))?(am|pm)?$"#, in: compact),
-          let hourText = parts[3], var hour = Int(hourText) else { return nil }
-    let minute = parts[4].flatMap { Int($0) } ?? 0
-    if let meridiem = parts[5] {
+    // Commas stay: without one "Dec 1, 11am" reads as December 11, 1am.
+    let compact = text.lowercased().filter { !$0.isWhitespace }
+    guard let parts = firstMatch(#"^(?:([a-z]{3})[a-z]*\.?(\d{1,2})(?:,(20\d{2}))?(?:,|at)?)?(\d{1,2})(?::(\d{2}))?(am|pm)?$"#, in: compact),
+          let hourText = parts[4], var hour = Int(hourText) else { return nil }
+    let minute = parts[5].flatMap { Int($0) } ?? 0
+    if let meridiem = parts[6] {
         guard (1...12).contains(hour) else { return nil }
         if meridiem == "am" { hour = hour == 12 ? 0 : hour } else if hour < 12 { hour += 12 }
-    } else if parts[4] == nil {
+    } else if parts[5] == nil {
         return nil  // a bare number is not a time
     }
     guard (0...23).contains(hour), (0...59).contains(minute) else { return nil }
@@ -453,10 +454,11 @@ func parseClaudeReset(_ text: String, zone: TimeZone, now: Date) -> Date? {
     calendar.timeZone = zone
     if let monthText = parts[1], let dayText = parts[2] {
         guard let month = monthNumbers[monthText], let day = Int(dayText), (1...31).contains(day) else { return nil }
-        let year = calendar.component(.year, from: now)
+        let namedYear = parts[3].flatMap { Int($0) }
+        let year = namedYear ?? calendar.component(.year, from: now)
         guard let candidate = calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))
         else { return nil }
-        if candidate < now.addingTimeInterval(-86_400) {
+        if namedYear == nil, candidate < now.addingTimeInterval(-86_400) {
             return calendar.date(from: DateComponents(year: year + 1, month: month, day: day, hour: hour, minute: minute))
         }
         return candidate
