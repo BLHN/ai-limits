@@ -757,6 +757,70 @@ private func loginShellOutput(_ flags: String, _ command: String, timeout: TimeI
     return (String(decoding: collected, as: UTF8.self), isFinal)
 }
 
+// MARK: - Proxy settings of the shell
+
+/// Proxy variables and extra certificates, in both spellings that Claude Code and Codex know.
+let shellNetworkNames = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS",
+                         "http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+
+/// Those variables as the user's shell has them. Finder starts the app without anything a profile sets, so a CLI
+/// that gets through a proxy in Terminal would fail here. Only for the CLIs' environment and only in memory:
+/// a proxy address can hold a password.
+final class ShellNetworkSettings: @unchecked Sendable {
+    static let shared = ShellNetworkSettings()
+    private let lock = NSLock()
+    private let ask: () -> (settings: [String: String]?, isFinal: Bool)
+    private var settings: [String: String] = [:]
+    private var askedAt = Date.distantPast
+    private var questions = 3
+
+    init(ask: @escaping () -> (settings: [String: String]?, isFinal: Bool) = { loginShellNetworkSettings() }) { self.ask = ask }
+
+    /// Asks on first use and keeps the answer until the app quits. A shell that ran out of time (a Mac still busy
+    /// starting up) is asked again after five minutes, three times in all; what .zprofile gave is used meanwhile.
+    func current(now: Date = Date()) -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        if questions > 0, now.timeIntervalSince(askedAt) >= 300 {
+            askedAt = now
+            let answer = ask()
+            questions = answer.isFinal ? 0 : questions - 1
+            settings = answer.settings ?? settings
+        }
+        return settings
+    }
+}
+
+/// nil when the shell gives no answer; `isFinal` is false when it may give another one next time. awk picks the
+/// variables by name in the shell, so nothing else from its environment, where people keep keys and tokens, ever
+/// reaches the app.
+func loginShellNetworkSettings(timeout: TimeInterval = 4,
+                               environment: [String: String] = ProcessInfo.processInfo.environment) -> (settings: [String: String]?, isFinal: Bool) {
+    let (begin, end) = ("ai-limits-begin", "ai-limits-end")
+    // A zero byte between the items: a value may have several lines.
+    let command = """
+    /usr/bin/awk 'BEGIN { printf "%c\(begin)%c", 0, 0; count = split("\(shellNetworkNames.joined(separator: " "))", names, " "); \
+    for (i = 1; i <= count; i++) if (names[i] in ENVIRON) printf "%s=%s%c", names[i], ENVIRON[names[i]], 0; printf "\(end)%c", 0 }'
+    """
+    // Interactive first, for .zshrc. If that hangs or turns into another program, .zprofile can still be read.
+    var isFinal = true
+    for flags in ["-lic", "-lc"] {
+        let output = loginShellOutput(flags, command, timeout: timeout, environment: environment)
+        let items = output.text.split(separator: "\0").map(String.init)
+        guard let first = items.lastIndex(of: begin), let last = items.lastIndex(of: end), first < last else {
+            isFinal = isFinal && output.isFinal
+            continue
+        }
+        var result: [String: String] = [:]
+        for item in items[(first + 1)..<last] {
+            let parts = item.split(separator: "=", maxSplits: 1).map(String.init)
+            if parts.count == 2, shellNetworkNames.contains(parts[0]) { result[parts[0]] = parts[1] }
+        }
+        return (result, isFinal)
+    }
+    return (nil, false)
+}
+
 // MARK: - Log roots
 
 extension UsageSources {

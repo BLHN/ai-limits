@@ -107,12 +107,15 @@ private func readJSONObject(_ url: URL) -> [String: Any]? {
 /// CLI path: accounts.json override, the usual install folders, then the login shell (Accounts.swift).
 func resolveCLI(_ name: String) -> String? { CLILocator.shared.locate(name) }
 
-/// The CLI's own folder goes first on PATH: node-based CLIs expect their node next to them.
-func childEnvironment(removingClaudeVariables: Bool, executable: String) -> [String: String] {
+/// The CLI's own folder goes first on PATH: node-based CLIs expect their node next to them. `network` fills in
+/// the proxy settings that the app was not itself started with.
+func childEnvironment(removingClaudeVariables: Bool, executable: String,
+                      network: [String: String] = ShellNetworkSettings.shared.current()) -> [String: String] {
     var environment = ProcessInfo.processInfo.environment
     if removingClaudeVariables {
         environment = environment.filter { !$0.key.hasPrefix("CLAUDE") && !$0.key.hasPrefix("ANTHROPIC") }
     }
+    environment.merge(network) { own, _ in own }
     var path = (environment["PATH"] ?? "").split(separator: ":").map(String.init).filter { !$0.isEmpty }
     let folder = (executable as NSString).deletingLastPathComponent
     path.removeAll { $0 == folder }
@@ -772,8 +775,9 @@ func fetchClaudeUsage(_ account: AccountConfig) throws -> ClaudeUsageReading {
 }
 
 /// CLAUDE_* variables are dropped, so the default login never inherits a CLAUDE_CONFIG_DIR.
-func claudeEnvironment(_ account: AccountConfig, binary: String) -> [String: String] {
-    var environment = childEnvironment(removingClaudeVariables: true, executable: binary)
+func claudeEnvironment(_ account: AccountConfig, binary: String,
+                       network: [String: String] = ShellNetworkSettings.shared.current()) -> [String: String] {
+    var environment = childEnvironment(removingClaudeVariables: true, executable: binary, network: network)
     environment["TERM"] = "xterm-256color"
     // The session lasts a few seconds: the user's hooks, plugins and MCP servers would only be started
     // to be cut off. Sign-in and settings.json "env" work as usual; older versions ignore the variable.

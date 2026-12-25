@@ -14,6 +14,7 @@
 - Pace and the forecast are worked out for the moment of the last check. Before, they improved by themselves while checks were failing. With old numbers the Analytics tab shows their age and the reason instead of a forecast.
 - `scripts/install.sh` verifies the new build and its copy before it touches the installed app, then swaps the two by renaming. An unsigned build, a full disk or Ctrl+C no longer costs you the working app. `build.sh` keeps the previous build until the new one is signed and verified.
 - A CLI installed with nvm is found: if the login shell does not know it, the app asks once more with `.zshrc` read. `--accounts`, `--check` and the other reports look for a CLI the way the app does, not through the `PATH` of your terminal.
+- A proxy set in your shell profile (`HTTPS_PROXY` and the like) now reaches `claude` and `codex`. The app asks the shell for these variables once per launch, keeps them in memory and passes them to the two CLIs only.
 
 ## 1.5.0 - login emails, 8 accounts
 

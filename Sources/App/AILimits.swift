@@ -1035,6 +1035,7 @@ private let legacySlots = [AccountSlot(id: "codex", kind: .codex, name: "Codex")
     try runFetchFailureSelfTest()
     try runClaudeSessionSelfTest()
     try runShellLookupSelfTest()
+    try runShellNetworkSelfTest()
     try withLanguage(.en) { try runIdentitySelfTest() }
     try runOnboardingSelfTest()
     try runAccountsSaveSelfTest()
@@ -1989,6 +1990,79 @@ private func runShellLookupSelfTest() throws {
     try expect(isBusy && isOver && appears(ended), 4569)
 }
 
+/// A proxy from the shell profile reaches the CLIs, and nothing else from that profile does.
+private func runShellNetworkSelfTest() throws {
+    let manager = FileManager.default
+    let temp = manager.temporaryDirectory.appendingPathComponent("ai-limits-selftest-\(UUID().uuidString)")
+    defer { try? manager.removeItem(at: temp) }
+    func ask(_ files: [String: String], timeout: TimeInterval = 4) throws -> (settings: [String: String]?, isFinal: Bool) {
+        let home = temp.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: home, withIntermediateDirectories: true)
+        for (name, text) in files { try Data(text.utf8).write(to: home.appendingPathComponent(name)) }
+        return loginShellNetworkSettings(timeout: timeout,
+                                         environment: ["HOME": home.path, "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"])
+    }
+    let proxy = "http://tester:p%40ss=word@proxy.example:8080"
+    try expect(try ask([".zshrc": "echo hello\nexport HTTPS_PROXY='\(proxy)' MY_API_TOKEN=made-up\n",
+                        ".zprofile": "export no_proxy=localhost,.example\nexport NODE_EXTRA_CA_CERTS=/tmp/ca.pem\n"])
+               == (["HTTPS_PROXY": proxy, "no_proxy": "localhost,.example", "NODE_EXTRA_CA_CERTS": "/tmp/ca.pem"], true), 4580)
+    // No proxy is an answer too; a .zshrc that hangs or leaves is not, but .zprofile can still be read.
+    let profile = "export ALL_PROXY=socks5://proxy.example\n"
+    try expect(try ask([:]) == ([:], true) && ask([".zshrc": "exec /usr/bin/true\n", ".zprofile": profile])
+               == (["ALL_PROXY": "socks5://proxy.example"], true), 4581)
+    // One that hangs may only be slow today, so that answer is not the last word.
+    try expect(try ask([".zshrc": "sleep 30\n", ".zprofile": profile]) == (["ALL_PROXY": "socks5://proxy.example"], false), 4585)
+    // A value may have several lines, and a line of another variable that looks like a setting is none.
+    try expect(try ask([".zshrc": "export NOTE=$'x\\nhttps_proxy=http://note.example\\nTOKEN=made-up' HTTP_PROXY=$'http://a.example\\nb'\n"])
+               == (["HTTP_PROXY": "http://a.example\nb"], true), 4586)
+    // The answer goes to both CLIs, below whatever the app was itself started with.
+    let before = ProcessInfo.processInfo.environment["HTTPS_PROXY"]
+    unsetenv("HTTPS_PROXY")
+    let settings = ShellNetworkSettings { (["HTTPS_PROXY": proxy], true) }
+    let passed = childEnvironment(removingClaudeVariables: false, executable: "/opt/x/codex", network: settings.current())
+    let toClaude = claudeEnvironment(AccountConfig(id: "claude", kind: .claude, name: "Claude", directory: nil), binary: "/opt/x/claude", network: settings.current())
+    setenv("HTTPS_PROXY", "http://own.example", 1)
+    let own = childEnvironment(removingClaudeVariables: false, executable: "/opt/x/codex", network: settings.current())
+    if let before { setenv("HTTPS_PROXY", before, 1) } else { unsetenv("HTTPS_PROXY") }
+    try expect(passed["HTTPS_PROXY"] == proxy && toClaude["HTTPS_PROXY"] == proxy && own["HTTPS_PROXY"] == "http://own.example", 4582)
+    // An answer lasts for the session. Without one the shell is asked again, five minutes apart and three times at most.
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    var asked = 0
+    let answering = ShellNetworkSettings { asked += 1; return ([:], true) }
+    for minute in 0..<60 { _ = answering.current(now: start.addingTimeInterval(Double(minute) * 60)) }
+    try expect(asked == 1, 4583)
+    asked = 0
+    var askedAt: [Int] = []
+    let silent = ShellNetworkSettings { asked += 1; return (asked == 5 ? ["HTTPS_PROXY": proxy] : nil, false) }
+    for minute in 0..<60 {
+        let count = asked
+        _ = silent.current(now: start.addingTimeInterval(Double(minute) * 60))
+        if asked > count { askedAt.append(minute) }
+    }
+    try expect(askedAt == [0, 5, 10], 4584)
+    // The same while .zshrc runs out of time: what .zprofile gives is used until the whole answer comes.
+    asked = 0
+    let slow = ShellNetworkSettings {
+        asked += 1
+        return asked == 1 ? (["no_proxy": "localhost"], false) : asked == 2 ? (nil, false) : (["HTTPS_PROXY": proxy], true)
+    }
+    let seen = [0, 4, 5, 9, 10, 60].map { slow.current(now: start.addingTimeInterval($0 * 60)) }
+    try expect(seen == [["no_proxy": "localhost"], ["no_proxy": "localhost"], ["no_proxy": "localhost"], ["no_proxy": "localhost"],
+                        ["HTTPS_PROXY": proxy], ["HTTPS_PROXY": proxy]] && asked == 3, 4587)
+    // Without settings handed to them, as in the app, both CLIs get those of the user's shell: here zsh in a made-up home.
+    let home = temp.appendingPathComponent("user")
+    try manager.createDirectory(at: home, withIntermediateDirectories: true)
+    try Data("export HTTPS_PROXY='\(proxy)'\n".utf8).write(to: home.appendingPathComponent(".zshrc"))
+    let real = ["HOME", "SHELL", "HTTPS_PROXY"].map { ($0, ProcessInfo.processInfo.environment[$0]) }
+    setenv("HOME", home.path, 1)
+    setenv("SHELL", "/bin/zsh", 1)
+    unsetenv("HTTPS_PROXY")
+    let codex = childEnvironment(removingClaudeVariables: false, executable: "/opt/x/codex")
+    let claude = claudeEnvironment(AccountConfig(id: "claude", kind: .claude, name: "Claude", directory: nil), binary: "/opt/x/claude")
+    for (name, value) in real { if let value { setenv(name, value, 1) } else { unsetenv(name) } }
+    try expect(codex["HTTPS_PROXY"] == proxy && claude["HTTPS_PROXY"] == proxy, 4588)
+}
+
 /// Whole `claude /usage` sessions against a stand-in that paints like Claude Code 2.1.332: the numbers of an
 /// earlier reading (11%) with a refresh line below them, then the server's (42%), a spinner all the while.
 private func runClaudeSessionSelfTest() throws {
@@ -2063,8 +2137,8 @@ private func runClaudeSessionSelfTest() throws {
     let inherited = ["CLAUDE_CONFIG_DIR": "/Users/tester/.claude-other", "ANTHROPIC_BASE_URL": "https://example.invalid"]
     let before = ProcessInfo.processInfo.environment
     for (key, value) in inherited { setenv(key, value, 1) }
-    let byDefault = claudeEnvironment(AccountConfig(id: "claude", kind: .claude, name: "Claude", directory: nil), binary: binary)
-    let separate = claudeEnvironment(AccountConfig(id: "work", kind: .claude, name: "Work", directory: "/Users/tester/.claude-work"), binary: binary)
+    let byDefault = claudeEnvironment(AccountConfig(id: "claude", kind: .claude, name: "Claude", directory: nil), binary: binary, network: [:])
+    let separate = claudeEnvironment(AccountConfig(id: "work", kind: .claude, name: "Work", directory: "/Users/tester/.claude-work"), binary: binary, network: [:])
     for key in inherited.keys { if let value = before[key] { setenv(key, value, 1) } else { unsetenv(key) } }
     try expect(byDefault.filter { $0.key.hasPrefix("CLAUDE") || $0.key.hasPrefix("ANTHROPIC") } == ["CLAUDE_CODE_SAFE_MODE": "1"]
                && separate["CLAUDE_CONFIG_DIR"] == "/Users/tester/.claude-work" && separate["CLAUDE_CODE_SAFE_MODE"] == "1"
@@ -2713,8 +2787,9 @@ private func runCheck() -> Bool {
         let reportFlags: Set = ["--prices", "--update-prices", "--analytics", "--accounts", "--check"]
         if CommandLine.arguments.contains(where: reportFlags.contains) {
             L10n.language = .en
-            // A report tells what the app sees, and Finder starts the app without this terminal's PATH.
+            // A report tells what the app sees, and Finder starts the app without this terminal's PATH and proxy.
             setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1)
+            for name in shellNetworkNames { unsetenv(name) }
         }
         if CommandLine.arguments.contains("--prices") {
             runPricesReport()
