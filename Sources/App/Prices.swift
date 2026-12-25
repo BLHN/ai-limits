@@ -12,7 +12,9 @@ import Foundation
 //   1. prices.json       — written by the user (optional),
 //   2. prices-auto.json  — downloaded and validated by this file,
 //   3. builtInPrices     — reference table compiled into the app.
-// Lookup: the longest key that is a prefix of the log model name.
+// Lookup: the longest key that is a prefix of the log model name, if only a release date or a tag in
+// brackets follows it. Keys of prices.json are prefixes on purpose and cover any rest. Another version
+// gets the price of the version before it and is named as approximately priced.
 
 // MARK: - Model price
 
@@ -23,6 +25,8 @@ struct ModelPrice: Equatable {
     var cacheWrite1h: Double
     var cacheRead: Double
     var output: Double
+    /// Set for prices.json: its keys are meant as the start of a name and cover every later version.
+    var coversPrefix = false
 
     /// A missing 1-hour price falls back to the 5-minute one (the pre-1h behaviour).
     init(input: Double, cacheWrite: Double, cacheWrite1h: Double? = nil, cacheRead: Double, output: Double) {
@@ -118,6 +122,7 @@ func parsePrices(_ data: Data) -> [String: ModelPrice] {
         result[prefix] = ModelPrice(input: priceNumber(entry, "input") ?? 0, cacheWrite: priceNumber(entry, "cacheWrite") ?? 0,
                                     cacheWrite1h: priceNumber(entry, "cacheWrite1h"),
                                     cacheRead: priceNumber(entry, "cacheRead") ?? 0, output: priceNumber(entry, "output") ?? 0)
+        result[prefix]?.coversPrefix = true
     }
     return result
 }
@@ -234,13 +239,40 @@ func loadPriceBook(userURL: URL = pricesURL, autoURL: URL = defaultAutoPricesURL
     mergePriceLayers(user: loadPrices(userURL), downloaded: loadAutoPrices(autoURL), builtin: builtInPrices)
 }
 
-/// Longest-prefix match on the model name.
+/// Longest-prefix match on the model name; for a version that has no price yet, the version before it.
 func price(for model: String, in prices: [String: ModelPrice]) -> ModelPrice? {
     priceKey(for: model, in: prices).flatMap { prices[$0] }
 }
 
 func priceKey(for model: String, in prices: [String: ModelPrice]) -> String? {
-    prices.keys.filter { model.hasPrefix($0) }.max { $0.count != $1.count ? $0.count < $1.count : $0 > $1 }
+    let longest = prices.keys.filter { model.hasPrefix($0) }.max { $0.count != $1.count ? $0.count < $1.count : $0 > $1 }
+    if let longest, isOwnPrice(longest, of: model, in: prices) { return longest }
+    // "claude-opus-5-6" starts with "claude-opus-5", but the version before it is "claude-opus-5-5". Only within
+    // a generation: the next one can cost a tenth of this one.
+    guard let wanted = modelVersion(model) else { return longest }
+    let stem = model.prefix { !$0.isNumber }
+    let earlier = prices.keys.filter { $0.hasPrefix(stem) }.compactMap { key in modelVersion(key).map { (key: key, version: $0) } }.filter {
+        $0.version.line == wanted.line && $0.version.numbers.first == wanted.numbers.first
+            && $0.version.numbers.lexicographicallyPrecedes(wanted.numbers)
+    }
+    return earlier.max { $0.version.numbers.lexicographicallyPrecedes($1.version.numbers) }?.key ?? longest
+}
+
+/// What may follow the name of a model without making it another one: a release date, a tag in brackets, or both.
+private let releaseSuffix = #"([-@](\d{8}|\d{4}-\d{2}-\d{2}))?(\[[^\]]*\])?$"#
+
+/// Whether `key` prices this very model, and not an earlier version of it.
+private func isOwnPrice(_ key: String, of model: String, in prices: [String: ModelPrice]) -> Bool {
+    guard model.hasPrefix(key) else { return false }
+    return model == key || prices[key]?.coversPrefix == true
+        || model.dropFirst(key.count).range(of: "^" + releaseSuffix, options: .regularExpression) != nil
+}
+
+/// "claude-opus-5-6[1m]" is version 5, 6 of "claude-opus-#"; "gpt-5.1-codex" is 5, 1 of "gpt-#-codex".
+private func modelVersion(_ name: String) -> (line: String, numbers: [Int])? {
+    let name = name.replacingOccurrences(of: releaseSuffix, with: "", options: .regularExpression)
+    guard let digits = name.range(of: #"\d+([.-]\d+)*"#, options: .regularExpression) else { return nil }
+    return (name.replacingCharacters(in: digits, with: "#"), name[digits].split { ".-".contains($0) }.compactMap { Int($0) })
 }
 
 /// Cost of one model's counters in USD. 1-hour cache writes are a subset of all cache writes.
@@ -266,6 +298,14 @@ func estimatedCost(_ models: [(model: String, counters: TokenCounters)], prices:
 /// Models with tokens and no price, by descending token total.
 func unpricedModels(_ models: [(model: String, counters: TokenCounters)], prices: [String: ModelPrice]) -> [String] {
     models.filter { !$0.counters.isZero && price(for: $0.model, in: prices) == nil }.map(\.model)
+}
+
+/// Models with tokens that are counted at the price of another model, by descending token total.
+func approximatelyPricedModels(_ models: [(model: String, counters: TokenCounters)], prices: [String: ModelPrice]) -> [String] {
+    models.filter { entry in
+        guard !entry.counters.isZero, let key = priceKey(for: entry.model, in: prices) else { return false }
+        return !isOwnPrice(key, of: entry.model, in: prices)
+    }.map(\.model)
 }
 
 /// "a, b" or "a, b and 3 more" ("a, b и ещё 3").
@@ -589,7 +629,7 @@ func performPriceUpdate(autoURL: URL = defaultAutoPricesURL, now: Date = Date())
         Task { @MainActor in self.check() }
     }
 
-    /// The usage scan reports whether a model with tokens in the last 30 days has no price.
+    /// The usage scan reports whether a model with tokens in the last 30 days has no price of its own.
     func noteUnpricedModels(_ any: Bool) {
         unpricedRecent = any
         if any { check() }

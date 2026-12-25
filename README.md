@@ -183,9 +183,9 @@ The Analytics tab reads the logs the CLIs already write on your Mac:
 
 Only files changed in the last 31 days are read. From each line the app takes the timestamp, the model name and the token counters (input, cache write, cache read, output); message ids are kept only as 64-bit hashes for deduplication. Days follow the system time zone. The first scan of a large log folder can take a while; later scans read only what was appended. Results are cached in `usage-cache.json` (plus `usage-cache.seen` with the dedupe hashes). The logs are rescanned every 5 minutes.
 
-**Costs are estimates.** They multiply your token counts by public pay-as-you-go API list prices. They are not your bill and say nothing about what a subscription costs; they are a way to compare usage between models and days. A model without a known price is listed and left out of the total.
+**Costs are estimates.** They multiply your token counts by public pay-as-you-go API list prices. They are not your bill and say nothing about what a subscription costs; they are a way to compare usage between models and days. A model without a known price is listed and left out of the total. A new version whose price is not in the tables yet (Opus 5.6 right after 5.5) is counted at the price of the version before it and listed as "Approximate price"; a new generation (Opus 6) has no price until it is in the tables.
 
-Prices come from three layers, highest priority first, matched by the longest key that is a prefix of the model name in the log:
+Prices come from three layers, highest priority first. A model is matched by the longest key that is a prefix of its name in the log; a new version without a key of its own takes that of the version before it:
 
 1. `prices.json`: your own overrides (optional).
 2. `prices-auto.json`: downloaded by the app.
@@ -196,9 +196,9 @@ Automatic update: once an hour the app checks whether the downloaded prices are 
 - `https://platform.claude.com/docs/en/about-claude/pricing.md`
 - `https://developers.openai.com/api/docs/pricing.md`
 
-If a model with tokens in the last 30 days has no price, it tries again at most once per 24 hours. A page whose table cannot be parsed or fails sanity checks is rejected and the previous prices stay. To update by hand, use "Update Prices" in the icon menu or `AILimits --update-prices`.
+If a model with tokens in the last 30 days has no price of its own, it tries again at most once per 24 hours. A page whose table cannot be parsed or fails sanity checks is rejected and the previous prices stay. To update by hand, use "Update Prices" in the icon menu or `AILimits --update-prices`.
 
-`prices.json` format, USD per million tokens (missing fields are 0, except `cacheWrite1h`, which defaults to `cacheWrite`):
+`prices.json` format, USD per million tokens (missing fields are 0, except `cacheWrite1h`, which defaults to `cacheWrite`). A key here is the start of a name: `claude-opus-5` also covers `claude-opus-5-6` as long as no longer key fits, and nothing is marked as approximate.
 
 ```json
 {

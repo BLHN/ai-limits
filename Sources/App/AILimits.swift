@@ -2430,6 +2430,7 @@ private func runAccountsSelfTest() throws {
                && usageDayDate(nov1, zone: plusFive) == parsedDate("2026-10-31T19:00:00Z"), 165)
 
     try runPricesSelfTest()
+    try runMissingPriceSelfTest()
     try runScannerSelfTest()
 }
 
@@ -2588,6 +2589,64 @@ private func runPricesSelfTest() throws {
     // A failed attempt 5 hours ago still blocks an out-of-turn refresh.
     try expect(priceRefreshDecision(now: now, fetchedAt: now - 2 * day, lastAttemptAt: now - 5 * hour, hasUnpricedRecentModel: true) == nil, 265)
     try expect(priceRefreshDecision(now: now, fetchedAt: now - 2 * day, lastAttemptAt: nil, hasUnpricedRecentModel: true) == .unpricedModel, 266)
+}
+
+/// A model that the price tables do not know yet: what it is counted at, and that it is named.
+private func runMissingPriceSelfTest() throws {
+    let built = builtInPrices
+    func approximate(_ model: String, _ prices: [String: ModelPrice]) -> Bool {
+        approximatelyPricedModels([(model, TokenCounters(input: 1)), ("gpt-6.1-sol", TokenCounters(input: 1))], prices: prices) == [model]
+    }
+
+    // A release date or a tag in brackets is still the same model.
+    for name in ["claude-opus-5-5", "claude-opus-5-5-20261101", "claude-opus-5-20260601", "claude-haiku-5-5[1m]",
+                 "claude-opus-5-5-20261101[1m]", "claude-opus-5-5@20261101", "gpt-6.1-terra-2026-11-01"] {
+        try expect(price(for: name, in: built) != nil && !approximate(name, built), 4600)
+    }
+
+    // A new version is counted at the price of the one before it, not of the oldest, and is named.
+    let mix = TokenCounters(input: 1_000_000, cacheWrite: 1_000_000, cacheRead: 100_000_000, output: 1_000_000)
+    for name in ["claude-opus-5-6", "claude-opus-5-6-20270105", "claude-opus-5-6[1m]"] {
+        try expect(estimatedCost([(name, mix)], prices: built) == cost(of: mix, at: built["claude-opus-5-5"]!), 4601)
+        try expect(approximate(name, built), 4602)
+    }
+    // Never at the price of a later one.
+    try expect(priceKey(for: "claude-opus-5-1", in: built) == "claude-opus-5" && approximate("claude-opus-5-1", built), 4603)
+    // The version may stand in the middle of the name.
+    let flat = ModelPrice(input: 1, cacheWrite: 1, cacheRead: 0.1, output: 5)
+    let codex = ["gpt-5": flat, "gpt-5-codex": flat, "gpt-5.1-codex": flat, "gpt-5.3-codex": flat, "gpt-5.5": flat]
+    try expect(priceKey(for: "gpt-5.2-codex", in: codex) == "gpt-5.1-codex" && approximate("gpt-5.2-codex", codex), 4604)
+    // The version before it need not start its name, and 4.10 comes after 4.8.
+    for (name, key) in [("gpt-6.2-sol", "gpt-6.1-sol"), ("gpt-6.3-astra", "gpt-6-astra"), ("claude-haiku-5-6", "claude-haiku-5-5")] {
+        try expect(priceKey(for: name, in: built) == key && approximate(name, built), 4609)
+    }
+    let opus4 = ["claude-opus-4": flat, "claude-opus-4-1": flat, "claude-opus-4-8": flat]
+    try expect(priceKey(for: "claude-opus-4-10", in: opus4) == "claude-opus-4-8" && approximate("claude-opus-4-10", opus4), 4610)
+    // A new generation has no price until it is in the tables (Haiku 5.5 costs a tenth of 4.5), nor has an older
+    // version or an unknown name.
+    for name in ["claude-opus-6", "gpt-7-sol", "claude-opus-4-8", "multi/openai/gpt-6.2-astra", "unknown"] {
+        try expect(unpricedModels([(name, TokenCounters(input: 1))], prices: built) == [name] && !approximate(name, built), 4605)
+    }
+    // The footnote names them as the rows above it do, each once.
+    try expect(shortModelNames(["claude-opus-5-6", "gpt-6.2-sol", "claude-opus-5-6-20270105"]) == ["Opus 5.6", "gpt-6.2-sol"], 4611)
+
+    // A key of prices.json is the start of a name on purpose: it covers the new version, and there is nothing to mark.
+    // Written for the version before, it says nothing about the new one.
+    func merged(_ key: String) -> [String: ModelPrice] {
+        let user = parsePrices(Data(#"{"\#(key)":{"input":7,"cacheWrite":7,"cacheRead":0.7,"output":30}}"#.utf8))
+        return mergePriceLayers(user: user, downloaded: AutoPrices(), builtin: built).prices
+    }
+    try expect(price(for: "claude-opus-5-6", in: merged("claude-opus-5"))?.input == 7
+               && !approximate("claude-opus-5-6", merged("claude-opus-5")), 4606)
+    try expect(price(for: "claude-opus-5-6", in: merged("claude-opus-5-5"))?.input == 7
+               && approximate("claude-opus-5-6", merged("claude-opus-5-5")), 4608)
+
+    // It asks for a download out of turn, like a model without any price.
+    let today = usageDay(epoch: Date().timeIntervalSince1970)
+    func recent(_ model: String) -> [String] {
+        unpricedRecentModels([today: ["claude": [model: TokenCounters(input: 1)]]], prices: built, today: today)
+    }
+    try expect(recent("claude-opus-5-6") == ["claude-opus-5-6"] && recent("claude-opus-5-5").isEmpty, 4607)
 }
 
 /// Synthetic transcripts in a temporary folder: dedupe, synthetic model, prefilter traps,

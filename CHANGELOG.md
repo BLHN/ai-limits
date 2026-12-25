@@ -15,6 +15,7 @@
 - `scripts/install.sh` verifies the new build and its copy before it touches the installed app, then swaps the two by renaming. An unsigned build, a full disk or Ctrl+C no longer costs you the working app. `build.sh` keeps the previous build until the new one is signed and verified.
 - A CLI installed with nvm is found: if the login shell does not know it, the app asks once more with `.zshrc` read. `--accounts`, `--check` and the other reports look for a CLI the way the app does, not through the `PATH` of your terminal.
 - A proxy set in your shell profile (`HTTPS_PROXY` and the like) now reaches `claude` and `codex`. The app asks the shell for these variables once per launch, keeps them in memory and passes them to the two CLIs only.
+- A new model version that is not in the price tables yet is counted at the price of the version before it (Opus 5.6 as 5.5 instead of 5.0, gpt-6.2-sol as gpt-6.1-sol instead of "no price") and listed as "Approximate price". The app looks for its own price within a day instead of waiting for the weekly update.
 
 ## 1.5.0 - login emails, 8 accounts
 

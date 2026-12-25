@@ -896,10 +896,11 @@ func scanUsage(sources: UsageSources, cacheURL: URL?, now: Date = Date(),
 
 // MARK: - App-side monitor
 
-/// Models with tokens in the last 30 days and no price ("unknown" Codex turns are not models).
+/// Models with tokens in the last 30 days and no price of their own ("unknown" Codex turns are not models).
 func unpricedRecentModels(_ days: UsageDays, prices: [String: ModelPrice], today: Int) -> [String] {
     UsageProvider.allCases.flatMap { provider in
-        unpricedModels(usageModels(days, provider: provider, lastDays: 30, today: today), prices: prices)
+        let models = usageModels(days, provider: provider, lastDays: 30, today: today)
+        return unpricedModels(models, prices: prices) + approximatelyPricedModels(models, prices: prices)
     }.filter { $0 != "unknown" }
 }
 
@@ -913,7 +914,7 @@ func unpricedRecentModels(_ days: UsageDays, prices: [String: ModelPrice], today
         didSet { if sources != oldValue { requestScan(force: true) } }
     }
 
-    /// After every scan: models with tokens in the last 30 days and no price.
+    /// After every scan: models with tokens in the last 30 days and no price of their own.
     @ObservationIgnored var onScan: (([String]) -> Void)?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private let cacheURL: URL
@@ -995,9 +996,13 @@ func runAnalyticsReport(useCache: Bool) {
     }
     print("models, 30d:")
     for provider in UsageProvider.allCases {
-        for entry in usageModels(outcome.days, provider: provider, lastDays: 30, today: today) {
-            let source = priceKey(for: entry.model, in: book.prices).flatMap { book.sources[$0]?.rawValue } ?? "no price"
-            print("  \(provider.rawValue) \(entry.model): \(countersLine(entry.counters)) price=\(source)")
+        let models = usageModels(outcome.days, provider: provider, lastDays: 30, today: today)
+        let approximate = Set(approximatelyPricedModels(models, prices: book.prices))
+        for entry in models {
+            let key = priceKey(for: entry.model, in: book.prices)
+            let source = key.flatMap { book.sources[$0]?.rawValue } ?? "no price"
+            let note = approximate.contains(entry.model) ? " (approximate, that of \(key ?? "?"))" : ""
+            print("  \(provider.rawValue) \(entry.model): \(countersLine(entry.counters)) price=\(source)\(note)")
         }
     }
     print("estimated API cost, USD (prices as of \(iso8601(book.asOf))):")

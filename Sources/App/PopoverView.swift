@@ -252,6 +252,11 @@ func displayModelName(_ id: String) -> String {
     return version.isEmpty ? name : name + " " + version.joined(separator: ".")
 }
 
+/// The names above, each once: a model may occur with and without its release date.
+func shortModelNames(_ ids: [String]) -> [String] {
+    ids.map(displayModelName).reduce(into: []) { names, name in if !names.contains(name) { names.append(name) } }
+}
+
 /// One answer per screen: what the period cost, who spent it, on which models, and how the days went.
 struct AnalyticsPane: View {
     let accounts: [AccountRow]
@@ -295,6 +300,7 @@ struct AnalyticsPane: View {
                 .prefix(4))
         }
         let missing = unpricedModels(all, prices: prices)
+        let approximate = approximatelyPricedModels(all, prices: prices)
         let pricesDay = dayCaption(usageDay(epoch: pricesAsOf.timeIntervalSince1970))
         let priceNote = L("Equivalent at API prices as of \(pricesDay), not what the subscription charges",
                           "Эквивалент по ценам API от \(pricesDay), а не списание по подписке")
@@ -372,6 +378,15 @@ struct AnalyticsPane: View {
                     .lineLimit(1).truncationMode(.tail)
                     .padding(.top, 10)
                     .help(L("These models are not in the total", "Эти модели не вошли в сумму"))
+            }
+            if !approximate.isEmpty {
+                Text(L("Approximate price: ", "Цена примерная: ") + unpricedCaption(shortModelNames(approximate)))
+                    .font(.system(size: 10)).foregroundStyle(Palette.muted)
+                    .lineLimit(1).truncationMode(.tail)
+                    .padding(.top, missing.isEmpty ? 10 : 3)
+                    .help(approximate.joined(separator: ", ") + "\n"
+                          + L("No price of their own yet, counted at the price of the previous version or the closest model",
+                              "Своей цены ещё нет, посчитано по цене прошлой версии или ближайшей модели"))
             }
         }
     }

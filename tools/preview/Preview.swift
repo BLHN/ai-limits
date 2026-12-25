@@ -107,7 +107,7 @@ import SwiftUI
             history.append(HistorySample(t: t, id: "claude-1", s: nil, w: step < 30 ? 40 - h : max(1, 100 - (h - 30) * 0.9), m: [:]))
         }
         history.append(HistorySample(t: now.addingTimeInterval(-600), id: "claude-2", s: nil, w: 86, m: [:]))
-        // Built-in prices with three models removed, so the footnote lists unpriced models ("…and 1 more").
+        // Built-in prices with three models removed: two have no price then, Fable 5.2 is counted as 5.1.
         var partial = builtInPrices
         for key in ["claude-haiku-5-5", "claude-fable-5-2", "gpt-6.1-sol"] { partial[key] = nil }
         func popover(_ tab: PopoverTab, _ period: UsagePeriod = .week, prices: [String: ModelPrice] = builtInPrices, plan: String = "Plus") -> some View {
