@@ -167,8 +167,10 @@ enum FetchFailure: String, Sendable {
     case probeNotTrusted
     /// Claude Code's first-run setup is not finished (it shows the theme choice instead of /usage).
     case setupRequired
-    /// Claude requested sign-in, or Codex did not return plan limits.
+    /// The CLI is signed out, or its login expired.
     case notLoggedIn
+    /// Codex answered without any limits: an API-key login, or a plan that has none.
+    case noPlanLimits
     /// Claude showed no quota percentages or explicitly marked them as last-known.
     case usageUnavailable
     /// The CLI binary was not found.
@@ -190,8 +192,10 @@ func fetchHint(_ failure: FetchFailure, kind: AccountKind) -> String {
     case .usageUnavailable:
         return L("No fresh quota data", "Нет свежих данных о лимитах")
     case .notLoggedIn:
-        if kind == .claude { return L("Sign in to Claude again", "Войдите в Claude заново") }
-        return L("Not logged in or no plan limits", "Нет входа или у тарифа нет лимитов")
+        return kind == .claude ? L("Sign in to Claude again", "Войдите в Claude заново")
+                               : L("Sign in to Codex again", "Войдите в Codex заново")
+    case .noPlanLimits:
+        return L("This login has no plan limits", "У этого входа нет лимитов")
     case .cliNotFound:
         let name = kind == .codex ? "codex" : "claude"
         return L("\(name) not found", "\(name) не найден")
@@ -204,10 +208,7 @@ func fetchHint(_ failure: FetchFailure, kind: AccountKind) -> String {
 func fixHint(_ failure: FetchFailure, kind: AccountKind) -> String {
     switch failure {
     case .probeNotTrusted: return L("Claude needs your OK once", "Claude ждёт вашего разрешения")
-    case .setupRequired, .usageUnavailable: return fetchHint(failure, kind: kind)
-    case .notLoggedIn:
-        if kind == .claude { return fetchHint(failure, kind: kind) }
-        return L("Not signed in or no plan limits", "Нет входа или у тарифа нет лимитов")
+    case .setupRequired, .usageUnavailable, .notLoggedIn, .noPlanLimits: return fetchHint(failure, kind: kind)
     case .cliNotFound:
         return kind == .codex ? L("Codex CLI is not installed", "Codex CLI не установлен")
                               : L("Claude Code is not installed", "Claude Code не установлен")
@@ -237,6 +238,9 @@ func fetchHintDetail(_ failure: FetchFailure, kind: AccountKind) -> String {
                 "Запустите codex и войдите через аккаунт ChatGPT; при входе по API-ключу лимитов тарифа нет.")
             : L("The Claude CLI login for this profile expired or is missing. Run claude auth login --claudeai for it and sign in in the browser.",
                 "Вход Claude CLI для этого профиля истёк или не выполнен. Запустите для него claude auth login --claudeai и войдите в браузере.")
+    case .noPlanLimits:
+        return L("Codex answered but reported no limits. That is normal for an API-key login and for plans without limits. To see limits, run codex login and sign in with a ChatGPT account whose plan has them.",
+                 "Codex ответил, но лимитов не передал. Так бывает при входе по API-ключу и у тарифов без лимитов. Чтобы видеть лимиты, запустите codex login и войдите через аккаунт ChatGPT, у тарифа которого они есть.")
     case .cliNotFound:
         return L("Install the CLI or set its path under \"cli\" in accounts.json. AI Limits looks again every 5 minutes.",
                  "Установите CLI или укажите путь в блоке \"cli\" файла accounts.json. AI Limits ищет его заново раз в 5 минут.")

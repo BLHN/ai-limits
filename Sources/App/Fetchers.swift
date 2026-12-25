@@ -165,10 +165,10 @@ func codexUsage(fromResponse data: Data, now: Date) throws -> Usage {
     guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
         throw FetchError("Codex: unreadable app-server response")
     }
-    if object["error"] != nil { throw FetchError("Codex: app-server returned an error", reason: .notLoggedIn) }
+    if let error = object["error"] { throw codexError(error) }
     guard let result = object["result"] as? [String: Any],
           let limits = result["rateLimits"] as? [String: Any] else {
-        throw FetchError("Codex: response has no rateLimits", reason: .notLoggedIn)
+        throw FetchError("Codex: response has no rateLimits", reason: .noPlanLimits)
     }
     var session: Quota?
     var weekly: Quota?
@@ -185,8 +185,25 @@ func codexUsage(fromResponse data: Data, now: Date) throws -> Usage {
         let isSession = finiteNumber(window["windowDurationMins"]).map { $0 <= 1440 } ?? (slot == "primary")
         if isSession { if session == nil { session = quota } } else if weekly == nil { weekly = quota }
     }
-    guard session != nil || weekly != nil else { throw FetchError("Codex: no rate-limit windows reported", reason: .notLoggedIn) }
+    guard session != nil || weekly != nil else { throw FetchError("Codex: no rate-limit windows reported", reason: .noPlanLimits) }
     return Usage(provider: "codex", updatedAt: iso8601(now), primary: session, secondary: weekly)
+}
+
+/// What an app-server error means, by the wording of codex 0.177. The text itself is never kept: it can
+/// carry a URL and the server's answer, so only the code and the HTTP status go into the description.
+func codexError(_ error: Any) -> FetchError {
+    let fields = error as? [String: Any]
+    let code = finiteNumber(fields?["code"]).map { String(format: "%.0f", $0) } ?? "without a code"
+    let message = (fields?["message"] as? String ?? "").lowercased()
+    if code == "-32600", message.contains("authentication required") {
+        return message.contains("chatgpt authentication")
+            ? FetchError("Codex: signed in with an API key, which has no plan limits", reason: .noPlanLimits)
+            : FetchError("Codex: not signed in", reason: .notLoggedIn)
+    }
+    let status = message.range(of: #"failed: [1-5]\d\d\b"#, options: .regularExpression).map { String(message[$0].suffix(3)) }
+    // The app-server lets an expired login through; it is the service that turns it down.
+    if status == "401" { return FetchError("Codex: the login expired (HTTP 401)", reason: .notLoggedIn) }
+    return FetchError("Codex: app-server error \(code)" + (status.map { " (HTTP \($0))" } ?? ""))
 }
 
 /// Host-only facts from the same response: window lengths (for pace) and the plan.

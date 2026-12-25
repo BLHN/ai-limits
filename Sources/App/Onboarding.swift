@@ -72,7 +72,7 @@ func terminalTask(for failure: FetchFailure, kind: AccountKind) -> TerminalTask?
     case (.probeNotTrusted, .claude): return .claudeTrust
     case (.setupRequired, .claude): return .claudeSetup
     case (.notLoggedIn, .claude): return .claudeLogin
-    case (.notLoggedIn, .codex): return .codexLogin
+    case (.notLoggedIn, .codex), (.noPlanLimits, .codex): return .codexLogin
     default: return nil
     }
 }
@@ -1116,7 +1116,7 @@ func failureTitle(_ failure: FetchFailure, kind: AccountKind) -> String {
         return kind == .claude ? L("Claude Code is not installed", "Claude Code не установлен")
                                : L("Codex CLI is not installed", "Codex CLI не установлен")
     case .probeNotTrusted: return L("Claude needs your OK once", "Claude ждёт вашего разрешения")
-    case .setupRequired, .usageUnavailable: return fetchHint(failure, kind: kind)
+    case .setupRequired, .usageUnavailable, .noPlanLimits: return fetchHint(failure, kind: kind)
     case .notLoggedIn: return L("Not signed in", "Вход не выполнен")
     case .failed: return L("Check failed", "Проверка не удалась")
     }
@@ -1140,6 +1140,9 @@ func failureExplanation(_ failure: FetchFailure, kind: AccountKind) -> String {
                 "Вход в Claude истёк или не выполнен. Откройте Терминал: он запустит вход для этого профиля в браузере.")
             : L("Open Terminal to sign in with your ChatGPT account. An API-key login has no plan limits to show.",
                 "Откройте Терминал и войдите через аккаунт ChatGPT. При входе по API-ключу лимитов тарифа нет.")
+    case .noPlanLimits:
+        return L("Codex answered but reported no limits. That is normal for an API-key login and for plans without limits. To see limits, open Terminal and sign in with a ChatGPT account whose plan has them.",
+                 "Codex ответил, но лимитов не передал. Так бывает при входе по API-ключу и у тарифов без лимитов. Чтобы видеть лимиты, откройте Терминал и войдите через аккаунт ChatGPT, у тарифа которого они есть.")
     case .failed:
         return L("The check did not finish. It often helps to check again; Details says where it stopped.",
                  "Проверка не завершилась. Часто помогает проверить ещё раз; в подробностях видно, где она остановилась.")
@@ -1166,7 +1169,7 @@ struct FixBlock: View {
                         .buttonStyle(FilledButtonStyle())
                     Button(L("I installed it, check again", "Установил, проверить")) { model.checkAgain(draft) }
                         .buttonStyle(OutlineButtonStyle())
-                case .probeNotTrusted, .setupRequired, .notLoggedIn:
+                case .probeNotTrusted, .setupRequired, .notLoggedIn, .noPlanLimits:
                     if let task {
                         Button { model.openTerminal(task, for: draft) } label: {
                             Label(L("Open Terminal", "Открыть Терминал"), systemImage: "terminal")

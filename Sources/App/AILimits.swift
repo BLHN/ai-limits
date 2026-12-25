@@ -1518,16 +1518,16 @@ private func runFetchFailureSelfTest() throws {
                && claudeUsageError(noUsage, authState: .unknown).reason == .usageUnavailable, 4272)
     try expect(reason { _ = try parseClaudeUsage("Do you trust the files in this folder?\n1. Yes, proceed", now: now) } == .probeNotTrusted
                && reason { _ = try parseClaudeUsage("Welcome to Claude Code\nSelect login method", now: now) } == .notLoggedIn
-               && reason { _ = try codexUsage(fromResponse: Data(#"{"id":2,"error":{"code":-32600}}"#.utf8), now: now) } == .notLoggedIn
-               && reason { _ = try codexUsage(fromResponse: Data(#"{"id":2,"result":{}}"#.utf8), now: now) } == .notLoggedIn
-               && reason { _ = try codexUsage(fromResponse: Data(#"{"id":2,"result":{"rateLimits":{}}}"#.utf8), now: now) } == .notLoggedIn
+               && reason { _ = try codexUsage(fromResponse: Data(#"{"id":2,"error":{"code":-32600}}"#.utf8), now: now) } == .failed
+               && reason { _ = try codexUsage(fromResponse: Data(#"{"id":2,"result":{}}"#.utf8), now: now) } == .noPlanLimits
+               && reason { _ = try codexUsage(fromResponse: Data(#"{"id":2,"result":{"rateLimits":{}}}"#.utf8), now: now) } == .noPlanLimits
                && reason { _ = try codexUsage(fromResponse: Data("not json".utf8), now: now) } == .failed
                && fetchFailure(of: CocoaError(.fileNoSuchFile)) == .failed
                && FetchError("x").reason == .failed, 340)
     try expect(withLanguage(.en) { [fetchHint(.probeNotTrusted, kind: .claude), fetchHint(.notLoggedIn, kind: .codex),
                                     fetchHint(.cliNotFound, kind: .claude), fetchHint(.cliNotFound, kind: .codex),
                                     fetchHint(.failed, kind: .claude)] }
-               == ["Run claude once in the probe folder — see README", "Not logged in or no plan limits",
+               == ["Run claude once in the probe folder — see README", "Sign in to Codex again",
                    "claude not found", "codex not found", "Check failed — run AILimits --check"]
                && withLanguage(.en) { fetchHint(.notLoggedIn, kind: .claude) } == "Sign in to Claude again"
                && withLanguage(.en) { fetchHintDetail(.notLoggedIn, kind: .claude) }.contains("claude auth login --claudeai")
@@ -1544,6 +1544,33 @@ private func runFetchFailureSelfTest() throws {
                && detail.contains("CLAUDE_CONFIG_DIR=<configDir> claude")
                && withLanguage(.ru) { fetchHintDetail(.probeNotTrusted, kind: .claude) }.contains("CLAUDE_CONFIG_DIR=<configDir> claude")
                && withLanguage(.ru) { fetchHintDetail(.notLoggedIn, kind: .codex) }.contains("API-ключу"), 343)
+    // What codex 0.177.4 answers, word for word (seen with a made-up login and a stand-in server).
+    func codexFailure(_ answer: String) -> (reason: FetchFailure?, text: String) {
+        do { _ = try codexUsage(fromResponse: Data(answer.utf8), now: now); return (nil, "") }
+        catch { return (fetchFailure(of: error), (error as? FetchError)?.description ?? "") }
+    }
+    func refused(_ code: Int, _ message: String) -> (reason: FetchFailure?, text: String) {
+        codexFailure("{\"id\":2,\"error\":{\"code\":\(code),\"message\":\"\(message)\"}}")
+    }
+    func answered(_ status: String) -> (reason: FetchFailure?, text: String) {
+        refused(-32603, "failed to fetch codex rate limits: GET https://chatgpt.com/backend-api/wham/usage failed: \(status); "
+                        + "content-type=application/json; body={'user': 'tester@example.com'}")
+    }
+    let signedOut = refused(-32600, "codex account authentication required to read rate limits")
+    let loginExpired = answered("401 Unauthorized")
+    try expect(signedOut.reason == .notLoggedIn && loginExpired.reason == .notLoggedIn, 4520)
+    // A network or server failure says nothing about the login; of its text only the code and the status are kept.
+    let offline = refused(-32603, "failed to fetch codex rate limits: error sending request for url (https://chatgpt.com/backend-api/wham/usage)")
+    let outages = ["500 Internal Server Error", "429 Too Many Requests", "403 Forbidden", "407 Proxy Authentication Required"].map(answered)
+    try expect(offline.reason == .failed && outages.allSatisfy { $0.reason == .failed }
+               && refused(-32601, "method not found").reason == .failed, 4521)
+    try expect(offline.text.contains("-32603") && outages.map { String($0.text.suffix(10)) } == ["(HTTP 500)", "(HTTP 429)", "(HTTP 403)", "(HTTP 407)"]
+               && (outages + [offline, loginExpired, signedOut]).allSatisfy { !$0.text.contains("://") && !$0.text.contains("@") }, 4522)
+    // An API-key login and a plan without windows are neither signed out nor broken.
+    let windowless = #"{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":null,"secondary":null,"credits":null,"planType":"free"}}}"#
+    try expect(refused(-32600, "chatgpt authentication required to read rate limits").reason == .noPlanLimits
+               && codexFailure(windowless).reason == .noPlanLimits
+               && terminalTask(for: .noPlanLimits, kind: .codex) == .codexLogin, 4523)
     // The failure reaches the row through the extras; it is never part of the published snapshot.
     let slot = AccountSlot(id: "claude-1", kind: .claude, name: "Claude")
     let failing = rows(for: [slot], usages: nil, extras: ["claude-1": AccountExtras(failure: .probeNotTrusted)])

@@ -532,14 +532,15 @@ struct LimitsSummary: View {
     @ViewBuilder private func failureLine(_ failure: FetchFailure, account: AccountRow) -> some View {
         let hint = Text(onFix == nil ? fetchHint(failure, kind: account.kind) : fixHint(failure, kind: account.kind)).font(.system(size: 11)).foregroundStyle(Palette.amber.opacity(0.8))
             .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+        let nothingToFix = failure == .usageUnavailable || failure == .noPlanLimits
         if let onFix {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 hint.onTapGesture { onFix(account.id) }
                 Spacer(minLength: 0)
-                Button(failure == .usageUnavailable ? L("Details", "Подробнее") : L("Fix", "Исправить")) { onFix(account.id) }
+                Button(nothingToFix ? L("Details", "Подробнее") : L("Fix", "Исправить")) { onFix(account.id) }
                     .buttonStyle(LinkButtonStyle())
                     .fixedSize()
-                    .accessibilityLabel(failure == .usageUnavailable ? L("Details: \(account.name)", "Подробнее: \(account.name)") : L("Fix \(account.name)", "Исправить: \(account.name)"))
+                    .accessibilityLabel(nothingToFix ? L("Details: \(account.name)", "Подробнее: \(account.name)") : L("Fix \(account.name)", "Исправить: \(account.name)"))
             }
             .help(fetchHintDetail(failure, kind: account.kind))
         } else {
