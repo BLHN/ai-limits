@@ -2431,6 +2431,7 @@ private func runAccountsSelfTest() throws {
 
     try runPricesSelfTest()
     try runMissingPriceSelfTest()
+    try runPricePagesSelfTest()
     try runScannerSelfTest()
 }
 
@@ -2647,6 +2648,70 @@ private func runMissingPriceSelfTest() throws {
         unpricedRecentModels([today: ["claude": [model: TokenCounters(input: 1)]]], prices: built, today: today)
     }
     try expect(recent("claude-opus-5-6") == ["claude-opus-5-6"] && recent("claude-opus-5-5").isEmpty, 4607)
+}
+
+/// The two pricing pages succeed and fail separately: what is downloaded next and which date is shown.
+private func runPricePagesSelfTest() throws {
+    let now = parsedDate("2026-12-20T12:00:00Z")!
+    let hour: TimeInterval = 3600, day: TimeInterval = 86_400
+    let pages: [PriceVendor: String] = [.anthropic: anthropicPricingExcerpt, .openai: openAIPricingExcerpt]
+    /// Age of each page's last accepted download and of the last attempt; nil is never.
+    func state(_ anthropic: TimeInterval?, _ openai: TimeInterval?, attempt: TimeInterval?) -> AutoPrices {
+        var state = AutoPrices()
+        for (vendor, age) in [(PriceVendor.anthropic, anthropic), (.openai, openai)].sorted(by: { ($0.1 ?? 0) > ($1.1 ?? 0) }) {
+            if let age { state = applyVendorResult(state, vendor: vendor, models: vendor.parse(pages[vendor]!), now: now - age) }
+        }
+        state.lastAttemptAt = attempt.map { now - $0 }
+        return state
+    }
+    func due(_ state: AutoPrices, unpriced: Bool = false) -> [PriceVendor] {
+        pricePagesDue(now: now, state: state, hasUnpricedRecentModel: unpriced)
+    }
+
+    // One page failed: that one alone is asked for again, the next day and not every hour.
+    for failed in [state(25 * hour, nil, attempt: 25 * hour), state(25 * hour, 8 * day, attempt: 25 * hour)] {
+        try expect(due(failed) == [.openai], 4620)
+    }
+    try expect(due(state(8 * day, 2 * day, attempt: 2 * day)) == [.anthropic], 4621)
+    try expect(due(state(5 * hour, nil, attempt: 5 * hour)).isEmpty && due(state(3 * day, 8 * day, attempt: 5 * hour)).isEmpty, 4622)
+    // Both old, as after a week offline: both, every hour. Both fresh: nothing, unless a model has no price.
+    try expect(due(state(8 * day, 9 * day, attempt: 2 * hour)) == PriceVendor.allCases
+               && due(state(nil, nil, attempt: 2 * hour)) == PriceVendor.allCases && due(AutoPrices()) == PriceVendor.allCases
+               && due(state(8 * day, 9 * day, attempt: 0.5 * hour)).isEmpty, 4623)
+    try expect(due(state(day, 2 * day, attempt: day)).isEmpty && due(state(day, 2 * day, attempt: day), unpriced: true) == PriceVendor.allCases
+               && due(state(day, 2 * day, attempt: 5 * hour), unpriced: true).isEmpty, 4624)
+
+    // The date under the costs is that of the older page; the built-in table stands in for a page never accepted.
+    func shownDate(_ state: AutoPrices) -> Date { mergePriceLayers(user: [:], downloaded: state, builtin: builtInPrices).asOf }
+    try expect(shownDate(state(hour, 9 * day, attempt: hour)) == now - 9 * day && shownDate(state(9 * day, hour, attempt: hour)) == now - 9 * day
+               && shownDate(state(hour, nil, attempt: hour)) == builtInPricesDate, 4625)
+
+    // Only the page asked for is downloaded. A failure moves neither its date nor its prices.
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ai-limits-selftest-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let file = folder.appendingPathComponent("prices-auto.json")
+    let before = state(2 * day, 8 * day, attempt: 2 * day)
+    func update(failing: Bool) throws -> (asked: [PriceVendor], saved: AutoPrices) {
+        final class Box: @unchecked Sendable { var asked: [PriceVendor] = [] }
+        try encodeAutoPrices(before).write(to: file)
+        let box = Box(), finished = DispatchSemaphore(value: 0)
+        Task.detached {
+            _ = await performPriceUpdate([.openai], autoURL: file, now: now) { vendor in
+                box.asked.append(vendor)
+                if failing { throw PriceFetchError(description: "HTTP 500") }
+                return pages[vendor]!
+            }
+            finished.signal()
+        }
+        finished.wait()
+        return (box.asked, loadAutoPrices(file))
+    }
+    let good = try update(failing: false), bad = try update(failing: true)
+    try expect(good.asked == [.openai] && bad.asked == [.openai], 4626)
+    try expect(good.saved.vendorFetchedAt == ["anthropic": now - 2 * day, "openai": now] && good.saved.models == before.models
+               && bad.saved.vendorFetchedAt == before.vendorFetchedAt && bad.saved.models == before.models
+               && good.saved.lastAttemptAt == now && bad.saved.lastAttemptAt == now, 4627)
 }
 
 /// Synthetic transcripts in a temporary folder: dedupe, synthetic model, prefilter traps,

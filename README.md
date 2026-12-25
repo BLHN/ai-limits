@@ -196,7 +196,7 @@ Automatic update: once an hour the app checks whether the downloaded prices are 
 - `https://platform.claude.com/docs/en/about-claude/pricing.md`
 - `https://developers.openai.com/api/docs/pricing.md`
 
-If a model with tokens in the last 30 days has no price of its own, it tries again at most once per 24 hours. A page whose table cannot be parsed or fails sanity checks is rejected and the previous prices stay. To update by hand, use "Update Prices" in the icon menu or `AILimits --update-prices`.
+If a model with tokens in the last 30 days has no price of its own, it tries again at most once per 24 hours. A page whose table cannot be parsed or fails sanity checks is rejected and the previous prices stay. If only one of the two pages fails when they are due, that page alone is tried again the next day. The date in the tooltip of the total is that of the older page. To update by hand, use "Update Prices" in the icon menu or `AILimits --update-prices`.
 
 `prices.json` format, USD per million tokens (missing fields are 0, except `cacheWrite1h`, which defaults to `cacheWrite`). A key here is the start of a name: `claude-opus-5` also covers `claude-opus-5-6` as long as no longer key fits, and nothing is marked as approximate.
 

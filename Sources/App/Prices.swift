@@ -218,8 +218,12 @@ struct PriceBook {
     var vendorFetchedAt: [String: Date] = [:]
     var userKeys = 0
 
-    /// Date of the newest layer in use: the download, else the built-in table.
-    var asOf: Date { downloadedAt ?? builtInPricesDate }
+    /// Date shown under the costs: that of the older pricing page, since either may hold the prices in use.
+    /// A page that was never accepted leaves its models to the built-in table.
+    var asOf: Date {
+        guard downloadedAt != nil else { return builtInPricesDate }
+        return PriceVendor.allCases.map { vendorFetchedAt[$0.rawValue] ?? builtInPricesDate }.min() ?? builtInPricesDate
+    }
 
     static var builtIn: PriceBook { mergePriceLayers(user: [:], downloaded: AutoPrices(), builtin: builtInPrices) }
 }
@@ -488,6 +492,17 @@ func priceRefreshDecision(now: Date, fetchedAt: Date?, lastAttemptAt: Date?, has
     return nil
 }
 
+/// Pages to download now. Both by the decision above, whose date is that of the page accepted last. When only
+/// one of them is missing or old, because its download failed, it is asked for alone and once per 24 h.
+func pricePagesDue(now: Date, state: AutoPrices, hasUnpricedRecentModel: Bool) -> [PriceVendor] {
+    if priceRefreshDecision(now: now, fetchedAt: state.fetchedAt, lastAttemptAt: state.lastAttemptAt,
+                            hasUnpricedRecentModel: hasUnpricedRecentModel) != nil { return PriceVendor.allCases }
+    if let lastAttemptAt = state.lastAttemptAt, now.timeIntervalSince(lastAttemptAt) < priceOutOfTurnSpacing { return [] }
+    return PriceVendor.allCases.filter { vendor in
+        state.vendorFetchedAt[vendor.rawValue].map { now.timeIntervalSince($0) >= priceStaleAfter } ?? true
+    }
+}
+
 // MARK: - Download
 
 struct PriceFetchError: Error, CustomStringConvertible {
@@ -578,14 +593,15 @@ func applyVendorResult(_ previous: AutoPrices, vendor: PriceVendor, models: [Str
     return next
 }
 
-/// Fetches, parses and validates both pages, then writes `autoURL` (also after a failed
+/// Fetches, parses and validates the given pages, then writes `autoURL` (also after a failed
 /// attempt, so the attempt time is persisted for the throttle).
-func performPriceUpdate(autoURL: URL = defaultAutoPricesURL, now: Date = Date()) async -> (outcomes: [VendorUpdateOutcome], writeError: String?) {
+func performPriceUpdate(_ vendors: [PriceVendor] = PriceVendor.allCases, autoURL: URL = defaultAutoPricesURL, now: Date = Date(),
+                        fetch: (PriceVendor) async throws -> String = fetchPricingPage) async -> (outcomes: [VendorUpdateOutcome], writeError: String?) {
     var state = loadAutoPrices(autoURL)
     var outcomes: [VendorUpdateOutcome] = []
-    for vendor in PriceVendor.allCases {
+    for vendor in vendors {
         do {
-            let models = vendor.parse(try await fetchPricingPage(vendor))
+            let models = vendor.parse(try await fetch(vendor))
             if let failure = priceValidationFailure(models) {
                 outcomes.append(VendorUpdateOutcome(vendor: vendor, parsed: models.count, failure: failure))
             } else {
@@ -641,22 +657,21 @@ func performPriceUpdate(autoURL: URL = defaultAutoPricesURL, now: Date = Date())
         running = true
         Task {
             let state = await Task.detached(priority: .utility) { loadAutoPrices(url) }.value
-            let due = priceRefreshDecision(now: Date(), fetchedAt: state.fetchedAt, lastAttemptAt: state.lastAttemptAt,
-                                           hasUnpricedRecentModel: unpriced) != nil
+            let due = pricePagesDue(now: Date(), state: state, hasUnpricedRecentModel: unpriced)
             running = false
-            if due { run() }
+            if !due.isEmpty { run(due) }
         }
     }
 
     /// Menu "Update prices": refresh now regardless of the schedule.
-    func refreshNow() { run() }
+    func refreshNow() { run(PriceVendor.allCases) }
 
-    private func run() {
+    private func run(_ vendors: [PriceVendor]) {
         guard !running else { return }
         running = true
         let url = autoURL
         Task {
-            _ = await Task.detached(priority: .utility) { await performPriceUpdate(autoURL: url) }.value
+            _ = await Task.detached(priority: .utility) { await performPriceUpdate(vendors, autoURL: url) }.value
             running = false
             onUpdate?()
         }
