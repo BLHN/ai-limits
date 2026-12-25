@@ -43,16 +43,23 @@ xcodebuild -quiet -project "$source_dir/AILimitsWidget.xcodeproj" \
   SYMROOT="$build_dir/xcode" OBJROOT="$build_dir/xcode/obj" \
   CONFIGURATION_BUILD_DIR="$build_dir/widget" build
 
+# Assembled, signed and verified in a hidden folder: only a good build replaces the previous one.
+# Ctrl+C can leave the folder behind, the next build removes it.
 app_bundle="$build_dir/AI Limits.app"
-rm -rf "$app_bundle"
-mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/PlugIns"
-cp "$build_dir/AILimits" "$app_bundle/Contents/MacOS/AILimits"
-cp "$source_dir/Resources/Info.plist" "$app_bundle/Contents/Info.plist"
-plutil -replace CFBundleIdentifier -string "$bundle_id" "$app_bundle/Contents/Info.plist"
-ditto "$build_dir/widget/AILimitsWidget.appex" "$app_bundle/Contents/PlugIns/AILimitsWidget.appex"
+staging_dir="$build_dir/.ai-limits-staging"
+staged_bundle="$staging_dir/AI Limits.app"
+trap 'rm -rf "$staging_dir"' EXIT
+rm -rf "$staging_dir"
+mkdir -p "$staged_bundle/Contents/MacOS" "$staged_bundle/Contents/PlugIns"
+cp "$build_dir/AILimits" "$staged_bundle/Contents/MacOS/AILimits"
+cp "$source_dir/Resources/Info.plist" "$staged_bundle/Contents/Info.plist"
+plutil -replace CFBundleIdentifier -string "$bundle_id" "$staged_bundle/Contents/Info.plist"
+ditto "$build_dir/widget/AILimitsWidget.appex" "$staged_bundle/Contents/PlugIns/AILimitsWidget.appex"
 codesign --force --sign "$sign_identity" --timestamp=none --entitlements "$source_dir/Resources/Widget.entitlements" \
-  "$app_bundle/Contents/PlugIns/AILimitsWidget.appex"
-codesign --force --sign "$sign_identity" --timestamp=none "$app_bundle"
-codesign --verify --deep --strict "$app_bundle"
+  "$staged_bundle/Contents/PlugIns/AILimitsWidget.appex"
+codesign --force --sign "$sign_identity" --timestamp=none "$staged_bundle"
+codesign --verify --deep --strict "$staged_bundle"
+rm -rf "$app_bundle"
+mv "$staged_bundle" "$app_bundle"
 
 print "Built: $app_bundle (install: scripts/install.sh \"$build_dir\"). The widget may need a real Apple Development identity: AI_LIMITS_SIGN_IDENTITY=\"Apple Development: ...\" ./build.sh"

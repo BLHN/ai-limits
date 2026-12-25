@@ -53,7 +53,9 @@ scripts/install.sh         # copies "AI Limits.app" to ~/Applications and opens 
 | `AI_LIMITS_BUNDLE_ID` | `local.ai-limits` | App bundle id. The widget gets `<id>.widget`. |
 | `AI_LIMITS_SIGN_IDENTITY` | `-` (ad-hoc) | `codesign` identity. See [Signing and the widget](#signing-and-the-widget). |
 
-`scripts/install.sh [build_dir]` asks a running copy to quit (it never force-kills it), replaces `~/Applications/AI Limits.app`, verifies the signature and opens the app.
+`build.sh` replaces the previous build in that folder only after the new one is signed and verified.
+
+`scripts/install.sh [build_dir]` first verifies the signature of the build, copies it into a hidden folder in `~/Applications` and verifies the copy. Only then does it ask a running copy to quit (it never force-kills it), put the new app in place of `~/Applications/AI Limits.app` and open it. If something fails on the way, you keep the old app.
 
 ### First run
 
@@ -354,6 +356,7 @@ Sources/App/                   menu bar app (host)
 Sources/Widget/Widget.swift    WidgetKit extension
 AILimitsWidget.xcodeproj       Xcode project for the widget extension only
 Resources/                     Info.plist files and the widget entitlements
+tests/install-test.sh          tests the installer and the signing step of build.sh
 tools/preview/                 renders the views to PNG from fixture data
 examples/                      sample accounts.json and billing.json
 docs/screenshots/              images used in this README
@@ -364,6 +367,7 @@ docs/screenshots/              images used in this README
 - Build: `./build.sh [build_dir]`. The host binary is compiled directly with `swiftc` from every file in `Sources/Shared` and `Sources/App`; the widget is built from `AILimitsWidget.xcodeproj` with `xcodebuild`. Both target macOS 14 on arm64.
 - Tests: `build.sh` runs `AILimits --self-test`, which covers the `/usage` and Codex parsers (including `account/read`), whole `claude /usage` sessions with a stand-in script, login emails (masking, same-login detection, never published), `accounts.json` handling and writing (8 accounts, several Codex homes), widget layouts for 5-8 accounts, `AI_LIMITS_DATA_DIR`, login discovery and Terminal script quoting, payment dates, pace, history, the log scanner on synthetic files and the price page parsers. Run it in Russian too: `AI_LIMITS_LANG=ru build/AILimits --self-test`.
 - Previews: `tools/preview/render.sh [out_dir]` renders the widget sizes, the floating panel, both popover tabs and the setup window steps (`onboarding-*.png`) from fixture data to PNG, without running the app. `AI_LIMITS_LANG=en|ru` picks the language.
+- Installer test: `tests/install-test.sh` checks `scripts/install.sh` and the signing step of `build.sh`: an unsigned or damaged build, a full disk, Ctrl+C, an app that does not quit. It works on tiny stand-in apps in a temporary home folder, needs no Xcode and does not touch your `~/Applications`.
 - Adding a file to `Sources/Shared`: the host build picks it up automatically, but the widget target lists its files explicitly. Add it to `AILimitsWidget.xcodeproj` (a `PBXFileReference`, a `PBXBuildFile` and an entry in the widget target's Sources build phase), or open the project in Xcode and tick the AILimitsWidget target for the file.
 - Environment variables for testing: `AI_LIMITS_DATA_DIR` (absolute or `~/...`: another data folder instead of `~/Library/Application Support/AILimits` for `accounts.json`, `billing.json`, `prices.json`, `prices-auto.json`, `history.jsonl`, the usage cache, `widget-snapshot.json`, the `ClaudeProbe` folder and the `Onboarding` scripts, for isolated test runs; the widget always reads the default folder, so it does not see a test run. Any other value, such as a relative path, stops the app with an error instead of falling back to the real folder. A test run also keeps its own preferences (setup done, Hide Emails, Floating Panel, panel position) in a separate `local.ai-limits.test-<hash>` domain and never changes Launch at Login), `AI_LIMITS_PROBE_DIR` (another folder for the Claude probe), `AI_LIMITS_USAGE_CACHE` (another cache path), `AI_LIMITS_PRICES_AUTO` (another `prices-auto.json` path), `AI_LIMITS_LANG`. The three specific paths win over `AI_LIMITS_DATA_DIR`. Example: `AI_LIMITS_DATA_DIR=/tmp/ail-test "build/AI Limits.app/Contents/MacOS/AILimits" --accounts`.
 - `AILimits --check` runs the real CLIs against your real accounts; it is not part of the automated build.

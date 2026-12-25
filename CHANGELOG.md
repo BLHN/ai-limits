@@ -12,6 +12,7 @@
 - Codex: a network or service failure is called "Check failed" instead of "Not logged in", an expired login still asks you to sign in, and an API-key login or a plan without limits has its own note. `--check` prints the error code and HTTP status.
 - The setup window writes only what you changed in it: entries of `accounts.json` with mistakes, past the first 8 or edited meanwhile are no longer erased, a file that cannot be read is not replaced, and accounts can be added only after the installed CLIs have been looked up.
 - Pace and the forecast are worked out for the moment of the last check. Before, they improved by themselves while checks were failing. With old numbers the Analytics tab shows their age and the reason instead of a forecast.
+- `scripts/install.sh` verifies the new build and its copy before it touches the installed app, then swaps the two by renaming. An unsigned build, a full disk or Ctrl+C no longer costs you the working app. `build.sh` keeps the previous build until the new one is signed and verified.
 
 ## 1.5.0 - login emails, 8 accounts
 

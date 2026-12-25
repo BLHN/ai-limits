@@ -48,7 +48,9 @@ scripts/install.sh         # копирует «AI Limits.app» в ~/Application
 | `AI_LIMITS_BUNDLE_ID` | `local.ai-limits` | Bundle id приложения. У виджета будет `<id>.widget`. |
 | `AI_LIMITS_SIGN_IDENTITY` | `-` (ad-hoc) | Идентичность для `codesign`. См. [Подпись и виджет](#подпись-и-виджет). |
 
-`scripts/install.sh [build_dir]` просит запущенную копию завершиться (принудительно не убивает), заменяет `~/Applications/AI Limits.app`, проверяет подпись и запускает приложение.
+`build.sh` заменяет прошлую сборку в этой папке, только когда новая подписана и проверена.
+
+`scripts/install.sh [build_dir]` сначала проверяет подпись сборки, копирует её в скрытую папку внутри `~/Applications` и проверяет копию. Только потом просит запущенную копию завершиться (принудительно не убивает), ставит новое приложение на место `~/Applications/AI Limits.app` и запускает его. Если по дороге что-то не получилось, остаётся старое приложение.
 
 ### Первый запуск
 
@@ -349,6 +351,7 @@ Sources/App/                   приложение в строке меню
 Sources/Widget/Widget.swift    расширение WidgetKit
 AILimitsWidget.xcodeproj       проект Xcode только для расширения виджета
 Resources/                     Info.plist и entitlements виджета
+tests/install-test.sh          тест установщика и шага подписи в build.sh
 tools/preview/                 рендер видов в PNG на тестовых данных
 examples/                      примеры accounts.json и billing.json
 docs/screenshots/              картинки для README
@@ -359,6 +362,7 @@ docs/screenshots/              картинки для README
 - Сборка: `./build.sh [build_dir]`. Основной бинарник собирается напрямую `swiftc` из всех файлов `Sources/Shared` и `Sources/App`, виджет — из `AILimitsWidget.xcodeproj` через `xcodebuild`. Цель для обоих — macOS 14, arm64.
 - Тесты: `build.sh` запускает `AILimits --self-test` — разбор `/usage` и ответа Codex (включая `account/read`), целые сеансы `claude /usage` на скрипте-заглушке, почты входов (маскировка, поиск одинаковых входов, отсутствие в снимке), обработка и запись `accounts.json` (8 аккаунтов, несколько home у Codex), раскладки виджета для 5-8 аккаунтов, `AI_LIMITS_DATA_DIR`, поиск входов и экранирование скриптов для Терминала, даты оплаты, темп, история, сканер логов на синтетических файлах, разбор страниц цен. Прогон на русском: `AI_LIMITS_LANG=ru build/AILimits --self-test`.
 - Превью: `tools/preview/render.sh [out_dir]` рисует размеры виджета, плавающую панель, обе вкладки окна и шаги окна настройки (`onboarding-*.png`) в PNG на тестовых данных, без запуска приложения. Язык задаёт `AI_LIMITS_LANG=en|ru`.
+- Тест установщика: `tests/install-test.sh` проверяет `scripts/install.sh` и шаг подписи в `build.sh`: сборка без подписи или повреждена, кончилось место на диске, нажали Ctrl+C, приложение не завершается. Работает на крошечных приложениях-заглушках во временной домашней папке, Xcode не нужен, вашу `~/Applications` не трогает.
 - Новый файл в `Sources/Shared`: основная сборка подхватит его сама, а у цели виджета файлы перечислены явно. Добавьте его в `AILimitsWidget.xcodeproj` (`PBXFileReference`, `PBXBuildFile` и строка в фазе Sources цели виджета) или откройте проект в Xcode и отметьте для файла цель AILimitsWidget.
 - Переменные окружения для отладки: `AI_LIMITS_DATA_DIR` (абсолютный путь или `~/...`: другая папка данных вместо `~/Library/Application Support/AILimits` для `accounts.json`, `billing.json`, `prices.json`, `prices-auto.json`, `history.jsonl`, кэша токенов, `widget-snapshot.json`, папки `ClaudeProbe` и скриптов `Onboarding` — для изолированных прогонов; виджет всегда читает обычную папку и тестовый прогон не видит. Любое другое значение, например относительный путь, останавливает приложение с ошибкой, а не возвращает его к настоящей папке. Настройки тестового прогона (настройка пройдена, «Скрыть почты», плавающая панель, её положение) хранятся отдельно, в домене `local.ai-limits.test-<hash>`, а автозапуск он не меняет), `AI_LIMITS_PROBE_DIR` (другая папка для опроса Claude), `AI_LIMITS_USAGE_CACHE` (другой путь кэша), `AI_LIMITS_PRICES_AUTO` (другой путь `prices-auto.json`), `AI_LIMITS_LANG`. Эти три конкретных пути важнее `AI_LIMITS_DATA_DIR`. Пример: `AI_LIMITS_DATA_DIR=/tmp/ail-test "build/AI Limits.app/Contents/MacOS/AILimits" --accounts`.
 - `AILimits --check` запускает настоящие CLI с вашими настоящими аккаунтами и в автоматическую сборку не входит.
