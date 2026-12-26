@@ -256,14 +256,14 @@ struct LimitsSummary: View {
     var hideEmails = false
 
     private func isStale(_ account: AccountRow) -> Bool {
-        (measurementAge(account.usage, now: now) ?? .infinity) > 180
+        isMeasurementStale(account.usage, now: now)
     }
     private var stale: Bool { sourceError || accounts.contains(where: isStale) }
     private var hairline: Color { Palette.text.opacity(0.08) }
 
     /// Secondary fact about an account: a delayed measurement outranks the payment date.
     @ViewBuilder private func accountNote(_ account: AccountRow, short: Bool) -> some View {
-        if isStale(account) {
+        if isStale(account) || (size == .panel && account.failure != nil && account.usage != nil) {
             Text(ageLabel(account.usage, now: now)).foregroundStyle(Palette.amber)
                 .help(L("Time since the last measurement", "Время с последнего измерения"))
         } else if let payment = paymentLabel(anchor: account.billingAnchor, now: now, short: short) {
@@ -488,7 +488,7 @@ struct LimitsSummary: View {
                         } else {
                             Text(L("No limits reported", "Сервис не передал лимиты")).font(.system(size: 11)).foregroundStyle(Palette.muted)
                         }
-                    } else if let failure = account.failure, isStale(account) {
+                    } else if let failure = account.failure, roomy || isStale(account) {
                         // Old numbers stay; a muted amber line says why they are not updating.
                         failureLine(failure, account: account)
                     }
@@ -496,7 +496,7 @@ struct LimitsSummary: View {
                         ForEach(items) { meter in
                             MeterLine(meter: meter, now: now, height: dense ? 15 : 18)
                             if showsPace && meter.id == "week",
-                               let pace = paceReading(meter.quota, window: account.weeklyWindow ?? weekWindow, now: now) {
+                               let pace = paceReading(meter.quota, window: account.weeklyWindow ?? weekWindow, measuredAt: parsedDate(account.usage?.updatedAt), now: now) {
                                 PaceLine(pace: pace, now: now)
                             }
                         }
@@ -532,13 +532,15 @@ struct LimitsSummary: View {
     @ViewBuilder private func failureLine(_ failure: FetchFailure, account: AccountRow) -> some View {
         let hint = Text(onFix == nil ? fetchHint(failure, kind: account.kind) : fixHint(failure, kind: account.kind)).font(.system(size: 11)).foregroundStyle(Palette.amber.opacity(0.8))
             .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+        let nothingToFix = failure == .usageUnavailable || failure == .noPlanLimits
         if let onFix {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 hint.onTapGesture { onFix(account.id) }
                 Spacer(minLength: 0)
-                Button(L("Fix", "Исправить")) { onFix(account.id) }
+                Button(nothingToFix ? L("Details", "Подробнее") : L("Fix", "Исправить")) { onFix(account.id) }
                     .buttonStyle(LinkButtonStyle())
-                    .accessibilityLabel(L("Fix \(account.name)", "Исправить: \(account.name)"))
+                    .fixedSize()
+                    .accessibilityLabel(nothingToFix ? L("Details: \(account.name)", "Подробнее: \(account.name)") : L("Fix \(account.name)", "Исправить: \(account.name)"))
             }
             .help(fetchHintDetail(failure, kind: account.kind))
         } else {

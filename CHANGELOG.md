@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.5.1 - Claude sign-in and honest check errors
+
+- Signing in to Claude from the app opens the browser sign-in (`claude auth login --claudeai`) for the right login folder instead of asking you to type `/login`.
+- When `/usage` shows no percentages, the app asks `claude auth status --json` once and tells an expired login ("Sign in to Claude again") from missing data ("No fresh quota data"). Only the signed-in flag and the login type are read.
+- Claude Code's first-run setup (theme choice) is recognized: "Finish Claude Code setup" with a Terminal session for it.
+- Percentages that Claude Code marks as "last-known usage" are no longer taken as fresh.
+- After a restart the last published numbers are reused only when `accounts.json` has not changed since.
+- A Claude reset date that names the year ("Jan 1, 2027 at 5am") or has a comma before the time ("Dec 1, 11am") is read correctly.
+- A Claude check ends as soon as `/usage` shows fresh numbers: about 3 seconds instead of 17. Claude Code reads the last seven days of its logs while that screen is open, so on a busy profile every check read 8 to 16 GB; now it is up to about 2 GB. Your hooks, plugins and MCP servers are no longer started for a check, and Claude Code is given time to quit by itself.
+- Codex: a network or service failure is called "Check failed" instead of "Not logged in", an expired login still asks you to sign in, and an API-key login or a plan without limits has its own note. `--check` prints the error code and HTTP status.
+- The setup window writes only what you changed in it: entries of `accounts.json` with mistakes, past the first 8 or edited meanwhile are no longer erased, a file that cannot be read is not replaced, and accounts can be added only after the installed CLIs have been looked up.
+- Pace and the forecast are worked out for the moment of the last check. Before, they improved by themselves while checks were failing. With old numbers the Analytics tab shows their age and the reason instead of a forecast.
+- `scripts/install.sh` verifies the new build and its copy before it touches the installed app, then swaps the two by renaming. An unsigned build, a full disk or Ctrl+C no longer costs you the working app. `build.sh` keeps the previous build until the new one is signed and verified.
+- A CLI installed with nvm is found: if the login shell does not know it, the app asks once more with `.zshrc` read. `--accounts`, `--check` and the other reports look for a CLI the way the app does, not through the `PATH` of your terminal.
+- A proxy set in your shell profile (`HTTPS_PROXY` and the like) now reaches `claude` and `codex`. The app asks the shell for these variables once per launch, keeps them in memory and passes them to the two CLIs only.
+- A new model version that is not in the price tables yet is counted at the price of the version before it (Opus 5.6 as 5.5 instead of 5.0, gpt-6.2-sol as gpt-6.1-sol instead of "no price") and listed as "Approximate price". The app looks for its own price within a day instead of waiting for the weekly update.
+- When one of the two pricing pages fails in the weekly update, that page is tried again the next day instead of a week later, and the date in the tooltip of the total is that of the older page.
+
 ## 1.5.0 - login emails, 8 accounts
 
 - Plan and login email under each account name in the popover, the floating panel and the setup window (Claude: `.claude.json`; Codex: `account/read` in the existing app-server session). Kept in memory only, never written, logged or sent; the widget is unchanged.

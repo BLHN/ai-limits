@@ -165,8 +165,14 @@ struct AccountExtras {
 enum FetchFailure: String, Sendable {
     /// Claude Code asked whether to trust the probe folder.
     case probeNotTrusted
-    /// The CLI answered but reported no plan limits: not logged in, API-key login, no plan.
+    /// Claude Code's first-run setup is not finished (it shows the theme choice instead of /usage).
+    case setupRequired
+    /// The CLI is signed out, or its login expired.
     case notLoggedIn
+    /// Codex answered without any limits: an API-key login, or a plan that has none.
+    case noPlanLimits
+    /// Claude showed no quota percentages or explicitly marked them as last-known.
+    case usageUnavailable
     /// The CLI binary was not found.
     case cliNotFound
     /// Timeout, early exit or anything else.
@@ -181,8 +187,15 @@ func fetchHint(_ failure: FetchFailure, kind: AccountKind) -> String {
     switch failure {
     case .probeNotTrusted:
         return L("Run claude once in the probe folder — see README", "Запустите claude в папке проверки — см. README")
+    case .setupRequired:
+        return L("Finish Claude Code setup", "Завершите настройку Claude Code")
+    case .usageUnavailable:
+        return L("No fresh quota data", "Нет свежих данных о лимитах")
     case .notLoggedIn:
-        return L("Not logged in or no plan limits", "Нет входа или у тарифа нет лимитов")
+        return kind == .claude ? L("Sign in to Claude again", "Войдите в Claude заново")
+                               : L("Sign in to Codex again", "Войдите в Codex заново")
+    case .noPlanLimits:
+        return L("This login has no plan limits", "У этого входа нет лимитов")
     case .cliNotFound:
         let name = kind == .codex ? "codex" : "claude"
         return L("\(name) not found", "\(name) не найден")
@@ -195,7 +208,7 @@ func fetchHint(_ failure: FetchFailure, kind: AccountKind) -> String {
 func fixHint(_ failure: FetchFailure, kind: AccountKind) -> String {
     switch failure {
     case .probeNotTrusted: return L("Claude needs your OK once", "Claude ждёт вашего разрешения")
-    case .notLoggedIn: return L("Not signed in or no plan limits", "Нет входа или у тарифа нет лимитов")
+    case .setupRequired, .usageUnavailable, .notLoggedIn, .noPlanLimits: return fetchHint(failure, kind: kind)
     case .cliNotFound:
         return kind == .codex ? L("Codex CLI is not installed", "Codex CLI не установлен")
                               : L("Claude Code is not installed", "Claude Code не установлен")
@@ -213,12 +226,21 @@ func fetchHintDetail(_ failure: FetchFailure, kind: AccountKind) -> String {
                  "Claude Code спрашивает, доверять ли папке \(claudeProbeFolderDisplay). Откройте её один раз в терминале и подтвердите:\n"
                  + "cd \(claudeProbeFolderDisplay.replacingOccurrences(of: " ", with: "\\ ")) && claude\n"
                  + "Для дополнительного входа: CLAUDE_CONFIG_DIR=<configDir> claude")
+    case .setupRequired:
+        return L("Claude Code shows its first-run setup (theme choice) for this profile instead of /usage. Open Terminal, pick a theme with the arrow keys and Enter, finish the remaining screens, then type /exit. AI Limits never types there.",
+                 "Для этого профиля Claude Code показывает первичную настройку (выбор темы) вместо /usage. Откройте Терминал, стрелками выберите тему и нажмите Enter, пройдите остальные экраны, затем введите /exit. AI Limits сам там ничего не вводит.")
+    case .usageUnavailable:
+        return L("Start a new Claude process with the same profile, not an existing session. Open /usage and look for current percentages. Sign in only if Claude asks. Do not share tokens or config files.",
+                 "Запустите Claude заново с тем же профилем, а не в уже открытой сессии. Проверьте в /usage, есть ли свежие проценты. Входите только по запросу Claude. Не отправляйте токены и файлы настроек.")
     case .notLoggedIn:
         return kind == .codex
             ? L("Run codex and sign in with your ChatGPT account; an API-key login has no plan limits.",
                 "Запустите codex и войдите через аккаунт ChatGPT; при входе по API-ключу лимитов тарифа нет.")
-            : L("Run claude in the probe folder, log in, finish the setup and check that /usage shows the limits.",
-                "Запустите claude в папке проверки, войдите, завершите настройку и проверьте, что /usage показывает лимиты.")
+            : L("The Claude CLI login for this profile expired or is missing. Run claude auth login --claudeai for it and sign in in the browser.",
+                "Вход Claude CLI для этого профиля истёк или не выполнен. Запустите для него claude auth login --claudeai и войдите в браузере.")
+    case .noPlanLimits:
+        return L("Codex answered but reported no limits. That is normal for an API-key login and for plans without limits. To see limits, run codex login and sign in with a ChatGPT account whose plan has them.",
+                 "Codex ответил, но лимитов не передал. Так бывает при входе по API-ключу и у тарифов без лимитов. Чтобы видеть лимиты, запустите codex login и войдите через аккаунт ChatGPT, у тарифа которого они есть.")
     case .cliNotFound:
         return L("Install the CLI or set its path under \"cli\" in accounts.json. AI Limits looks again every 5 minutes.",
                  "Установите CLI или укажите путь в блоке \"cli\" файла accounts.json. AI Limits ищет его заново раз в 5 минут.")
@@ -250,6 +272,11 @@ func measurementAge(_ usage: Usage?, now: Date) -> TimeInterval? {
     guard let measured = parsedDate(usage?.updatedAt) else { return nil }
     let age = now.timeIntervalSince(measured)
     return age >= -10 ? max(0, age) : nil
+}
+
+/// No new measurement for three minutes: the numbers are then shown with their age.
+func isMeasurementStale(_ usage: Usage?, now: Date) -> Bool {
+    (measurementAge(usage, now: now) ?? .infinity) > 180
 }
 
 func ageLabel(_ usage: Usage?, now: Date) -> String {
@@ -358,8 +385,8 @@ func sameLoginTitle(_ earlier: String, _ later: String) -> String {
 /// What to do about it, for the later account.
 func sameLoginHint(_ later: String, kind: AccountKind) -> String {
     kind == .claude
-        ? L("Sign \(later) into your other Claude account: open Terminal for its login folder and type /login.",
-            "Войдите в \(later) под другим аккаунтом Claude: откройте Терминал для его папки входа и введите /login.")
+        ? L("Sign \(later) into your other Claude account: Open Terminal starts the sign-in for its login folder; pick the other account in the browser.",
+            "Войдите в \(later) под другим аккаунтом Claude: «Открыть Терминал» запустит вход для его папки входа; выберите в браузере другой аккаунт.")
         : L("Sign \(later) into your other ChatGPT account: open Terminal and run codex login for its folder.",
             "Войдите в \(later) под другим аккаунтом ChatGPT: откройте Терминал и выполните codex login для его папки.")
 }
@@ -450,12 +477,13 @@ struct PaceReading: Equatable {
     let runsOut: Date?
 }
 
-/// Elapsed share of the window against the used share. nil when the reset is unknown or
-/// past, the window has barely started (< 3 % elapsed) or the limit is already exhausted.
-func paceReading(_ quota: Quota, window: TimeInterval, now: Date) -> PaceReading? {
-    guard window > 0, let reset = parsedDate(quota.resetsAt), reset > now, quota.remaining > 0 else { return nil }
+/// Elapsed share of the window against the used share, both at the moment of the measurement: the time
+/// that has passed since says nothing about the use. nil when the reset is unknown or past, the window
+/// had barely started (< 3 % elapsed) or the limit is already exhausted.
+func paceReading(_ quota: Quota, window: TimeInterval, measuredAt: Date?, now: Date) -> PaceReading? {
+    guard window > 0, let measuredAt, let reset = parsedDate(quota.resetsAt), reset > now, quota.remaining > 0 else { return nil }
     let start = reset.addingTimeInterval(-window)
-    let elapsedSeconds = now.timeIntervalSince(start)
+    let elapsedSeconds = min(measuredAt, now).timeIntervalSince(start)
     let elapsed = elapsedSeconds / window
     guard elapsed >= 0.03, elapsed <= 1 else { return nil }
     let used = max(0, min(100, quota.usedPercent)) / 100
@@ -490,6 +518,9 @@ func paceCaption(_ pace: PaceReading, now: Date) -> String {
     case .reserve(let points): text = L("\(points)% under pace", "Запас \(points)%")
     case .overspend(let points): text = L("\(points)% over pace", "Перерасход \(points)%")
     }
-    if let runsOut = pace.runsOut { text += L(" · lasts until ", " · хватит до ") + paceMoment(runsOut, now: now) }
+    if let runsOut = pace.runsOut {
+        text += runsOut > now ? L(" · lasts until ", " · хватит до ") + paceMoment(runsOut, now: now)
+                              : L(" · may have run out", " · лимит мог кончиться")
+    }
     return text
 }

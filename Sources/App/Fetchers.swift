@@ -107,12 +107,15 @@ private func readJSONObject(_ url: URL) -> [String: Any]? {
 /// CLI path: accounts.json override, the usual install folders, then the login shell (Accounts.swift).
 func resolveCLI(_ name: String) -> String? { CLILocator.shared.locate(name) }
 
-/// The CLI's own folder goes first on PATH: node-based CLIs expect their node next to them.
-func childEnvironment(removingClaudeVariables: Bool, executable: String) -> [String: String] {
+/// The CLI's own folder goes first on PATH: node-based CLIs expect their node next to them. `network` fills in
+/// the proxy settings that the app was not itself started with.
+func childEnvironment(removingClaudeVariables: Bool, executable: String,
+                      network: [String: String] = ShellNetworkSettings.shared.current()) -> [String: String] {
     var environment = ProcessInfo.processInfo.environment
     if removingClaudeVariables {
         environment = environment.filter { !$0.key.hasPrefix("CLAUDE") && !$0.key.hasPrefix("ANTHROPIC") }
     }
+    environment.merge(network) { own, _ in own }
     var path = (environment["PATH"] ?? "").split(separator: ":").map(String.init).filter { !$0.isEmpty }
     let folder = (executable as NSString).deletingLastPathComponent
     path.removeAll { $0 == folder }
@@ -128,13 +131,14 @@ func childEnvironment(removingClaudeVariables: Bool, executable: String) -> [Str
 final class ChildProcesses: @unchecked Sendable {
     static let shared = ChildProcesses()
     private let lock = NSLock()
-    private var groups: [pid_t: Bool] = [:]  // pid -> signal its whole process group
+    private var signals: [pid_t: (group: Bool, signal: Int32)] = [:]
 
-    func add(_ pid: pid_t, group: Bool) { lock.lock(); groups[pid] = group; lock.unlock() }
-    func remove(_ pid: pid_t) { lock.lock(); groups[pid] = nil; lock.unlock() }
+    /// `group`: signal its whole process group. `signal`: what makes it quit.
+    func add(_ pid: pid_t, group: Bool, signal: Int32 = SIGTERM) { lock.lock(); signals[pid] = (group, signal); lock.unlock() }
+    func remove(_ pid: pid_t) { lock.lock(); signals[pid] = nil; lock.unlock() }
     func terminateAll() {
-        lock.lock(); let current = groups; lock.unlock()
-        for (pid, group) in current { kill(group ? -pid : pid, SIGTERM) }
+        lock.lock(); let current = signals; lock.unlock()
+        for (pid, child) in current { kill(child.group ? -pid : pid, child.signal) }
     }
 }
 
@@ -165,10 +169,10 @@ func codexUsage(fromResponse data: Data, now: Date) throws -> Usage {
     guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
         throw FetchError("Codex: unreadable app-server response")
     }
-    if object["error"] != nil { throw FetchError("Codex: app-server returned an error", reason: .notLoggedIn) }
+    if let error = object["error"] { throw codexError(error) }
     guard let result = object["result"] as? [String: Any],
           let limits = result["rateLimits"] as? [String: Any] else {
-        throw FetchError("Codex: response has no rateLimits", reason: .notLoggedIn)
+        throw FetchError("Codex: response has no rateLimits", reason: .noPlanLimits)
     }
     var session: Quota?
     var weekly: Quota?
@@ -185,8 +189,25 @@ func codexUsage(fromResponse data: Data, now: Date) throws -> Usage {
         let isSession = finiteNumber(window["windowDurationMins"]).map { $0 <= 1440 } ?? (slot == "primary")
         if isSession { if session == nil { session = quota } } else if weekly == nil { weekly = quota }
     }
-    guard session != nil || weekly != nil else { throw FetchError("Codex: no rate-limit windows reported", reason: .notLoggedIn) }
+    guard session != nil || weekly != nil else { throw FetchError("Codex: no rate-limit windows reported", reason: .noPlanLimits) }
     return Usage(provider: "codex", updatedAt: iso8601(now), primary: session, secondary: weekly)
+}
+
+/// What an app-server error means, by the wording of codex 0.177. The text itself is never kept: it can
+/// carry a URL and the server's answer, so only the code and the HTTP status go into the description.
+func codexError(_ error: Any) -> FetchError {
+    let fields = error as? [String: Any]
+    let code = finiteNumber(fields?["code"]).map { String(format: "%.0f", $0) } ?? "without a code"
+    let message = (fields?["message"] as? String ?? "").lowercased()
+    if code == "-32600", message.contains("authentication required") {
+        return message.contains("chatgpt authentication")
+            ? FetchError("Codex: signed in with an API key, which has no plan limits", reason: .noPlanLimits)
+            : FetchError("Codex: not signed in", reason: .notLoggedIn)
+    }
+    let status = message.range(of: #"failed: [1-5]\d\d\b"#, options: .regularExpression).map { String(message[$0].suffix(3)) }
+    // The app-server lets an expired login through; it is the service that turns it down.
+    if status == "401" { return FetchError("Codex: the login expired (HTTP 401)", reason: .notLoggedIn) }
+    return FetchError("Codex: app-server error \(code)" + (status.map { " (HTTP \($0))" } ?? ""))
 }
 
 /// Host-only facts from the same response: window lengths (for pace) and the plan.
@@ -334,6 +355,8 @@ func fetchCodexUsage(_ account: AccountConfig, timeout: TimeInterval = 20) throw
 func terminalLines(_ raw: String) -> [String] {
     let scalars = Array(raw.unicodeScalars)
     var output = String.UnicodeScalarView()
+    var atHome = false
+    var pendingCR = false
     var index = 0
     while index < scalars.count {
         let scalar = scalars[index]
@@ -344,9 +367,19 @@ func terminalLines(_ raw: String) -> [String] {
                 var end = index + 2
                 while end < scalars.count, !(0x40...0x7E).contains(scalars[end].value) { end += 1 }
                 guard end < scalars.count else { break }
+                let params = String(String.UnicodeScalarView(scalars[(index + 2)..<end]))
                 switch scalars[end] {
-                case "H", "f": output.append("\n")
-                case "C", "G": output.append(" ")
+                case "J" where params == "2" || (atHome && (params.isEmpty || params == "0")):
+                    output = String.UnicodeScalarView()
+                    pendingCR = false
+                case "K" where params == "2" || (pendingCR && (params.isEmpty || params == "0")):
+                    while let last = output.last, last != "\n" { output.removeLast() }
+                    pendingCR = false
+                case "H", "f":
+                    atHome = ["", "1", ";", "1;1"].contains(params)
+                    pendingCR = false
+                    output.append("\n")
+                case "C", "G": atHome = false; output.append(" ")
                 default: break
                 }
                 index = end + 1
@@ -365,7 +398,11 @@ func terminalLines(_ raw: String) -> [String] {
             }
             continue
         }
-        if scalar == "\r" || scalar == "\n" {
+        atHome = false
+        if pendingCR && scalar != "\n" { output.append("\n") }
+        pendingCR = scalar == "\r"
+        if pendingCR { index += 1; continue }
+        if scalar == "\n" {
             output.append("\n")
         } else if scalar == "\t" {
             output.append(" ")
@@ -380,8 +417,33 @@ func terminalLines(_ raw: String) -> [String] {
 }
 
 func containsTrustPrompt(_ lines: [String]) -> Bool {
-    let compact = lines.joined().lowercased().filter { !$0.isWhitespace }
-    return compact.contains("trustthisfolder") || compact.contains("trustthefilesinthisfolder")
+    let questions = ["doyoutrustthisfolder?", "doyoutrustthefilesinthisfolder?"]
+    let prompts = questions + questions.map { "quicksafetycheck:" + $0 }
+        + ["yes,itrustthisfolder", "1.yes,itrustthisfolder"]
+    let border = CharacterSet(charactersIn: " │┃║╭╮╰╯─❯>")
+    var candidates: [String] = []
+    for line in lines {
+        let part = line.trimmingCharacters(in: border).lowercased().filter { !$0.isWhitespace }
+        guard !part.isEmpty else { continue }
+        candidates = (candidates + [""]).map { $0 + part }.filter { candidate in
+            prompts.contains { $0.hasPrefix(candidate) }
+        }
+        if candidates.contains(where: prompts.contains) { return true }
+    }
+    return false
+}
+
+/// Claude Code's first-run onboarding (theme choice) instead of /usage. Spaces may be lost
+/// (cursor moves), so every gap is optional. It needs the heading plus both theme options, so
+/// a sentence that merely quotes the heading or mentions /theme does not count, and a screen
+/// with quota percentages (a real /usage reading) never does.
+func containsClaudeSetupScreen(_ lines: [String]) -> Bool {
+    let text = lines.joined(separator: " ")
+    func has(_ pattern: String) -> Bool {
+        text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    guard has(#"choose\s*the\s*text\s*style\s*that\s*looks\s*best"#), has(#"dark\s*mode"#), has(#"light\s*mode"#) else { return false }
+    return !has(#"\d+(?:\.\d+)?\s*%\s*used"#)
 }
 
 private func firstMatch(_ pattern: String, in text: String) -> [String?]? {
@@ -393,18 +455,19 @@ private func firstMatch(_ pattern: String, in text: String) -> [String?]? {
 private let monthNumbers = ["jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
                             "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12]
 
-/// "8:29am", "5am", "Nov 10 at 4:59am" (whitespace optional) in `zone`, relative to `now`.
-/// A bare time is its next occurrence; a dated reset uses the current year, or the next one
-/// when that date would be more than a day in the past.
+/// "8:29am", "5am", "Nov 10 at 4:59am", "Nov 10, 4:59am", "Jan 1, 2027 at 5am" (whitespace optional)
+/// in `zone`, relative to `now`. A bare time is its next occurrence; a date without a year is in the
+/// current year, or in the next one when it would be more than a day in the past.
 func parseClaudeReset(_ text: String, zone: TimeZone, now: Date) -> Date? {
-    let compact = text.lowercased().filter { !$0.isWhitespace && $0 != "," }
-    guard let parts = firstMatch(#"^(?:([a-z]{3})[a-z]*\.?(\d{1,2})(?:at)?)?(\d{1,2})(?::(\d{2}))?(am|pm)?$"#, in: compact),
-          let hourText = parts[3], var hour = Int(hourText) else { return nil }
-    let minute = parts[4].flatMap { Int($0) } ?? 0
-    if let meridiem = parts[5] {
+    // Commas stay: without one "Dec 1, 11am" reads as December 11, 1am.
+    let compact = text.lowercased().filter { !$0.isWhitespace }
+    guard let parts = firstMatch(#"^(?:([a-z]{3})[a-z]*\.?(\d{1,2})(?:,(20\d{2}))?(?:,|at)?)?(\d{1,2})(?::(\d{2}))?(am|pm)?$"#, in: compact),
+          let hourText = parts[4], var hour = Int(hourText) else { return nil }
+    let minute = parts[5].flatMap { Int($0) } ?? 0
+    if let meridiem = parts[6] {
         guard (1...12).contains(hour) else { return nil }
         if meridiem == "am" { hour = hour == 12 ? 0 : hour } else if hour < 12 { hour += 12 }
-    } else if parts[4] == nil {
+    } else if parts[5] == nil {
         return nil  // a bare number is not a time
     }
     guard (0...23).contains(hour), (0...59).contains(minute) else { return nil }
@@ -412,10 +475,11 @@ func parseClaudeReset(_ text: String, zone: TimeZone, now: Date) -> Date? {
     calendar.timeZone = zone
     if let monthText = parts[1], let dayText = parts[2] {
         guard let month = monthNumbers[monthText], let day = Int(dayText), (1...31).contains(day) else { return nil }
-        let year = calendar.component(.year, from: now)
+        let namedYear = parts[3].flatMap { Int($0) }
+        let year = namedYear ?? calendar.component(.year, from: now)
         guard let candidate = calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))
         else { return nil }
-        if candidate < now.addingTimeInterval(-86_400) {
+        if namedYear == nil, candidate < now.addingTimeInterval(-86_400) {
             return calendar.date(from: DateComponents(year: year + 1, month: month, day: day, hour: hour, minute: minute))
         }
         return candidate
@@ -434,16 +498,46 @@ struct ClaudeUsageReading {
     var isComplete: Bool { usage.primary != nil && usage.secondary?.resetsAt != nil }
 }
 
+/// What one forced repaint of the `/usage` screen shows.
+enum ClaudeUsageScreen { case partial, refreshing, settled }
+
+/// Until the server answers, `/usage` shows the numbers of an earlier reading (or none) and says so
+/// below them: "Refreshing usage…" or "Loading usage data…". Only a whole frame proves that the line is
+/// gone, so `.settled` also needs the key hint that ends the screen ("Esc to close") after the numbers.
+func claudeUsageScreen(_ raw: String) -> ClaudeUsageScreen {
+    let lines = terminalLines(raw)
+    func last(_ pattern: String) -> Int? {
+        lines.lastIndex { $0.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }
+    }
+    if last(#"refreshing\s*usage|loading\s*usage\s*data"#) != nil { return .refreshing }
+    guard let numbers = last(#"%\s*used"#), let hint = last(#"esc\s*to\s*\w"#), hint > numbers else { return .partial }
+    return .settled
+}
+
 /// Pure parser for the `/usage` screen: terminal text (escapes allowed) + now -> usage.
 /// Percentages on the screen are USED percentages.
-func parseClaudeUsage(_ raw: String, now: Date) throws -> ClaudeUsageReading {
+func parseClaudeUsage(_ raw: String, now: Date, readSeconds: TimeInterval = 0, warmup: String = "") throws -> ClaudeUsageReading {
+    guard readSeconds < 12 else { throw FetchError("Claude: /usage read timed out", reason: .failed) }
     let lines = terminalLines(raw)
-    if containsTrustPrompt(lines) {
+    // Only a prompt can survive from warmup, and only when there was no later content or erase.
+    let promptLines = lines.isEmpty ? terminalLines(warmup + raw) : lines
+    if containsTrustPrompt(promptLines) {
         throw FetchError("Claude: the probe folder is not trusted yet (open claude there once and confirm)", reason: .probeNotTrusted)
+    }
+    let border = CharacterSet(charactersIn: " │┃║╭╮╰╯─❯>")
+    if promptLines.contains(where: {
+        ["select login method", "select login method:", "not logged in · please run /login"]
+            .contains($0.trimmingCharacters(in: border).lowercased())
+    }) { throw FetchError("Claude: sign-in requested", reason: .notLoggedIn) }
+    if containsClaudeSetupScreen(promptLines) {
+        throw FetchError("Claude: first-run setup is not finished (theme choice)", reason: .setupRequired)
+    }
+    if lines.joined(separator: " ").range(of: #"showing\s*last[-‑ ]known\s*usage"#, options: [.regularExpression, .caseInsensitive]) != nil {
+        throw FetchError("Claude: /usage showed a previous reading", reason: .usageUnavailable)
     }
     // Split into sections, each starting at a "Current session" / "Current week (X)" header.
     var sections: [(title: String?, body: String)] = []
-    let header = try! NSRegularExpression(pattern: #"Current\s*(?:session|week\s*\(([^)]*)\))"#, options: [.caseInsensitive])
+    let header = try! NSRegularExpression(pattern: #"Current\s*(?:session|week\s*\(([^)]*)\))(?=\s*(?:$|[^\p{L}\s]))"#, options: [.caseInsensitive])
     for line in lines {
         let range = NSRange(line.startIndex..., in: line)
         let matches = header.matches(in: line, range: range)
@@ -467,7 +561,7 @@ func parseClaudeUsage(_ raw: String, now: Date) throws -> ClaudeUsageReading {
     var week: Quota?
     var models: [ModelQuota] = []
     for section in sections {
-        guard let percentText = firstMatch(#"(\d+(?:\.\d+)?)\s*%\s*used"#, in: section.body)?[1],
+        guard let percentText = firstMatch(#"^[\s\p{S}\p{Pd}\[\]│|:·]*(\d+(?:\.\d+)?)\s*%\s*used"#, in: section.body)?[1],
               let used = Double(percentText) else { continue }
         var resetsAt: String?
         if let resetText = firstMatch(#"Resets?\s*([^\n]*)"#, in: section.body)?[1] {
@@ -493,7 +587,10 @@ func parseClaudeUsage(_ raw: String, now: Date) throws -> ClaudeUsageReading {
         if let existing = models.firstIndex(where: { $0.id == id }) { models[existing] = model } else { models.append(model) }
     }
     guard session != nil || week != nil else {
-        throw FetchError("Claude: no \"Current session\" or \"Current week\" section in /usage output", reason: .notLoggedIn)
+        guard lines.contains(where: { $0.rangeOfCharacter(from: .letters) != nil }) else {
+            throw FetchError("Claude: /usage did not produce readable fresh output in time", reason: .failed)
+        }
+        throw FetchError("Claude: /usage did not report quota percentages", reason: .usageUnavailable)
     }
     return ClaudeUsageReading(usage: Usage(provider: "claude", updatedAt: iso8601(now), primary: session, secondary: week),
                               models: models)
@@ -567,10 +664,33 @@ func claudeProbeDirectory() throws -> URL {
 
 private let TIOCSWINSZ_REQUEST: UInt = 0x8008_7467  // _IOW('t', 103, struct winsize)
 
+/// posix_spawn into a session of its own, with default signals and no descriptors but those in `actions`.
+func spawnInOwnSession(_ executable: String, _ arguments: [String], environment: [String: String],
+                       actions: inout posix_spawn_file_actions_t?) -> pid_t? {
+    var attributes: posix_spawnattr_t?
+    posix_spawnattr_init(&attributes)
+    defer { posix_spawnattr_destroy(&attributes) }
+    var defaults = sigset_t()
+    sigfillset(&defaults)
+    posix_spawnattr_setsigdefault(&attributes, &defaults)
+    var mask = sigset_t()
+    sigemptyset(&mask)
+    posix_spawnattr_setsigmask(&attributes, &mask)
+    let flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
+    posix_spawnattr_setflags(&attributes, Int16(flags))
+
+    let argv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) } + [nil]
+    let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+    defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
+    var child: pid_t = 0
+    return posix_spawn(&child, executable, &actions, &attributes, argv, envp) == 0 ? child : nil
+}
+
 private final class PseudoTerminalChild {
     let master: Int32
     let pid: pid_t
     private var closed = false
+    private var stopped = false
 
     init(executable: String, arguments: [String], environment: [String: String],
          directory: String, rows: UInt16, columns: UInt16) throws {
@@ -592,24 +712,9 @@ private final class PseudoTerminalChild {
         posix_spawn_file_actions_adddup2(&actions, 0, 1)
         posix_spawn_file_actions_adddup2(&actions, 0, 2)
         posix_spawn_file_actions_addchdir_np(&actions, directory)
-        var attributes: posix_spawnattr_t?
-        posix_spawnattr_init(&attributes)
-        defer { posix_spawnattr_destroy(&attributes) }
-        var defaults = sigset_t()
-        sigfillset(&defaults)
-        posix_spawnattr_setsigdefault(&attributes, &defaults)
-        var mask = sigset_t()
-        sigemptyset(&mask)
-        posix_spawnattr_setsigmask(&attributes, &mask)
-        let flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
-        posix_spawnattr_setflags(&attributes, Int16(flags))
-
-        let argv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) } + [nil]
-        let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
-        defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
-        var child: pid_t = 0
-        let status = posix_spawn(&child, executable, &actions, &attributes, argv, envp)
-        guard status == 0 else { close(master); throw FetchError("Claude: could not start claude") }
+        guard let child = spawnInOwnSession(executable, arguments, environment: environment, actions: &actions) else {
+            close(master); throw FetchError("Claude: could not start claude")
+        }
         self.master = master
         self.pid = child
         ChildProcesses.shared.add(child, group: true)
@@ -638,76 +743,167 @@ private final class PseudoTerminalChild {
         kill(pid, SIGWINCH)
     }
 
-    /// SIGTERM to the child's process group, SIGKILL after a short grace, then reap.
+    /// SIGTERM to the child's process group, SIGKILL after a short grace, then reap. Runs once.
+    /// The output is read to the end meanwhile: a CLI stuck on a full terminal cannot finish by itself, and
+    /// killed in the middle of a settings write Claude Code leaves a .claude.json.tmp file behind.
     func stop() {
+        guard !stopped else { return }
+        stopped = true
         let target = getpgid(pid) == pid ? -pid : pid
         kill(target, SIGTERM)
         var status: Int32 = 0
         var reaped = false
-        let grace = Date().addingTimeInterval(1.5)
+        let grace = Date().addingTimeInterval(3)
         while Date() < grace {
             if waitpid(pid, &status, WNOHANG) == pid { reaped = true; break }
-            usleep(50_000)
+            if closed { usleep(50_000) } else if readChunk(master, until: Date().addingTimeInterval(0.05))?.isEmpty == true { closed = true }
         }
-        if !reaped {
-            kill(target, SIGKILL)
-            _ = waitpid(pid, &status, 0)
-        } else {
-            kill(target, SIGKILL)  // leftovers in the child's own group, if any
-        }
-        close(master)
+        kill(target, SIGKILL)  // the child itself when the grace is over, or leftovers in its own group
+        close(master)  // before the wait: unread output can hold up even a killed child
+        if !reaped { _ = waitpid(pid, &status, 0) }
         ChildProcesses.shared.remove(pid)
     }
 }
 
 /// Runs `claude /usage` for one Claude account in a pseudo-terminal. The first paint may show
-/// cached numbers, so the first ~10 s are discarded; a window resize then forces one full
-/// repaint with fresh values, and only those bytes are parsed.
+/// cached numbers, so only a full repaint, forced by a window resize, is parsed: the first one
+/// after the CLI has finished refreshing, or one after ~10 s when the screen does not tell.
 func fetchClaudeUsage(_ account: AccountConfig) throws -> ClaudeUsageReading {
     guard let binary = resolveCLI("claude") else { throw FetchError("Claude: claude CLI not found", reason: .cliNotFound) }
     let directory = try claudeProbeDirectory()
-    // CLAUDE_* variables are dropped, so the default login never inherits a CLAUDE_CONFIG_DIR.
-    var environment = childEnvironment(removingClaudeVariables: true, executable: binary)
+    return try readClaudeUsage(binary: binary, environment: claudeEnvironment(account, binary: binary), directory: directory)
+}
+
+/// CLAUDE_* variables are dropped, so the default login never inherits a CLAUDE_CONFIG_DIR.
+func claudeEnvironment(_ account: AccountConfig, binary: String,
+                       network: [String: String] = ShellNetworkSettings.shared.current()) -> [String: String] {
+    var environment = childEnvironment(removingClaudeVariables: true, executable: binary, network: network)
     environment["TERM"] = "xterm-256color"
+    // The session lasts a few seconds: the user's hooks, plugins and MCP servers would only be started
+    // to be cut off. Sign-in and settings.json "env" work as usual; older versions ignore the variable.
+    environment["CLAUDE_CODE_SAFE_MODE"] = "1"
     if let configDirectory = account.directory { environment["CLAUDE_CONFIG_DIR"] = configDirectory }
+    return environment
+}
+
+/// The session itself; the limits are parameters for the self-test only.
+func readClaudeUsage(binary: String, environment: [String: String], directory: URL,
+                     warmupLimit: TimeInterval = 10, repaintLimit: TimeInterval = 5) throws -> ClaudeUsageReading {
     let child = try PseudoTerminalChild(executable: binary, arguments: ["/usage"], environment: environment,
                                         directory: directory.path, rows: 50, columns: 160)
     defer { child.stop() }
 
-    var trustPrompt = false
-    var seenBytes = 0
-    let warmup = child.read(for: 10) { data, _ in
-        guard data.count != seenBytes else { return false }
-        seenBytes = data.count
-        trustPrompt = containsTrustPrompt(terminalLines(String(decoding: data, as: UTF8.self)))
-        return trustPrompt
+    // While this screen is open the CLI reads a week of the profile's logs, gigabytes of them, so it is
+    // closed as soon as the refresh line has come and gone.
+    let warmupStarted = Date()
+    let warmupEnd = warmupStarted.addingTimeInterval(warmupLimit)
+    var warmup = child.read(for: warmupLimit) { data, _ in claudeUsageScreen(String(decoding: data, as: UTF8.self)) == .refreshing }
+    var started = Date()
+    var fresh = Data()
+    var settled = false
+    var rows: UInt16 = 120  // tall enough for the whole screen; another size each time, or nothing is repainted
+    while !settled, !child.hasClosed, Date() < warmupEnd {
+        child.resize(rows: rows, columns: 170)
+        rows = rows == 120 ? 121 : 120
+        started = Date()
+        fresh = child.read(for: min(1, warmupEnd.timeIntervalSinceNow)) { data, _ in
+            claudeUsageScreen(String(decoding: data, as: UTF8.self)) != .partial
+        }
+        settled = claudeUsageScreen(String(decoding: fresh, as: UTF8.self)) == .settled
+        warmup.append(fresh)
+        if !settled { warmup.append(child.read(for: min(0.4, warmupEnd.timeIntervalSinceNow)) { _, _ in false }) }
     }
-    if trustPrompt {
-        throw FetchError("Claude: the probe folder is not trusted yet (open claude there once and confirm)", reason: .probeNotTrusted)
-    }
+    let promptHistory = Date().timeIntervalSince(warmupStarted) < 12 ? String(decoding: warmup, as: UTF8.self) : ""
     if child.hasClosed && warmup.isEmpty { throw FetchError("Claude: claude exited without output") }
 
-    child.resize(rows: 60, columns: 170)
-    let started = Date()
-    let fresh = child.read(for: 5) { data, quiet in
-        guard quiet >= 1.5, !data.isEmpty else { return false }
-        return (try? parseClaudeUsage(String(decoding: data, as: UTF8.self), now: Date()))?.isComplete ?? false
-    }
-    do {
-        return try parseClaudeUsage(String(decoding: fresh, as: UTF8.self), now: Date())
-    } catch let error as FetchError where error.reason == .notLoggedIn {
-        // "Not signed in" only when claude actually repainted a screen without limits in time;
-        // no repaint, or a read stretched by sleep or load, is an ordinary failed check.
-        let reason = claudeMissingUsageReason(repaintBytes: fresh.count, readSeconds: Date().timeIntervalSince(started))
-        guard reason == .notLoggedIn else {
-            throw FetchError("Claude: /usage did not finish drawing in time (no fresh repaint)", reason: reason)
+    if !settled {
+        child.resize(rows: 60, columns: 170)
+        started = Date()
+        fresh = child.read(for: repaintLimit) { data, quiet in
+            guard quiet >= 1.5, !data.isEmpty else { return false }
+            return (try? parseClaudeUsage(String(decoding: data, as: UTF8.self), now: Date()))?.isComplete ?? false
         }
-        throw error
+    }
+    let now = Date()
+    do {
+        return try parseClaudeUsage(String(decoding: fresh, as: UTF8.self), now: now, readSeconds: now.timeIntervalSince(started), warmup: promptHistory)
+    } catch let error as FetchError where error.reason == .usageUnavailable {
+        // No fresh percentages: a signed-out CLI shows costs instead, so ask it once.
+        child.stop()
+        throw claudeUsageError(error, authState: claudeAuthStatus(binary: binary, environment: environment, directory: directory))
     }
 }
 
-/// Why a /usage read found no limits section: .notLoggedIn only when claude repainted a
-/// screen within the expected time (5 s read plus some slack); otherwise .failed.
-func claudeMissingUsageReason(repaintBytes: Int, readSeconds: TimeInterval) -> FetchFailure {
-    repaintBytes > 0 && readSeconds < 12 ? .notLoggedIn : .failed
+/// Refines a /usage `.usageUnavailable` error by the CLI's login state; unknown keeps the original.
+func claudeUsageError(_ error: FetchError, authState: ClaudeAuthState) -> FetchError {
+    switch authState {
+    case .signedOut:
+        return FetchError("Claude: the CLI is signed out or its login expired (auth status: not logged in)", reason: .notLoggedIn)
+    case .signedIn(let method) where !claudeSubscriptionAuthMethods.contains(method):
+        return FetchError("Claude: /usage reported no plan limits; the CLI uses an API-key login, which has none", reason: .usageUnavailable)
+    default:
+        return error
+    }
+}
+
+/// What `claude auth status --json` says about the profile's login.
+enum ClaudeAuthState: Equatable {
+    case signedIn(method: String)
+    case signedOut
+    case unknown
+}
+
+/// authMethod values of a subscription login, the only kind with plan limits in /usage.
+let claudeSubscriptionAuthMethods: Set<String> = ["claude.ai", "oauth_token", "oauth"]
+
+/// Reads only `loggedIn` and `authMethod` from the raw status output. The output also names the
+/// account's email and organization; nothing else is decoded, kept or returned.
+func claudeAuthState(fromStatusOutput data: Data) -> ClaudeAuthState {
+    let text = String(decoding: data.prefix(65536), as: UTF8.self)
+    func capture(_ pattern: String) -> String? {  // case-sensitive, unlike firstMatch
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range])
+    }
+    guard let loggedIn = capture(#""loggedIn"\s*:\s*(true|false)"#) else { return .unknown }
+    guard loggedIn == "true" else { return .signedOut }
+    guard let method = capture(#""authMethod"\s*:\s*"([a-z_.]{1,32})""#), method != "none" else { return .unknown }
+    return .signedIn(method: method)
+}
+
+/// Runs `claude auth status --json` once, without a terminal or input, with the probe's
+/// environment and folder. Gives .unknown on any failure or after `timeout`.
+func claudeAuthStatus(binary: String, environment: [String: String], directory: URL, timeout: TimeInterval = 10) -> ClaudeAuthState {
+    _ = ignoreSigpipe
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: binary)
+    process.arguments = ["auth", "status", "--json"]
+    process.environment = environment
+    process.currentDirectoryURL = directory
+    let output = Pipe()
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    do { try process.run() } catch { return .unknown }
+    let pid = process.processIdentifier
+    ChildProcesses.shared.add(pid, group: false)
+    defer {
+        if process.isRunning { process.terminate() }
+        let grace = Date().addingTimeInterval(2)
+        while process.isRunning && Date() < grace { usleep(50_000) }
+        if process.isRunning { kill(pid, SIGKILL) }
+        process.waitUntilExit()
+        ChildProcesses.shared.remove(pid)
+    }
+    let deadline = Date().addingTimeInterval(timeout)
+    let reader = output.fileHandleForReading.fileDescriptor
+    var buffer = Data()
+    while true {
+        guard let chunk = readChunk(reader, until: deadline) else { return .unknown }
+        if chunk.isEmpty { break }
+        buffer.append(chunk)
+        if buffer.count > 65536 { return .unknown }
+    }
+    return claudeAuthState(fromStatusOutput: buffer)
 }

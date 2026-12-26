@@ -25,6 +25,16 @@ import SwiftUI
                 models: [ModelQuota(id: "f", title: "Fable", quota: q(38, "2026-11-15T22:34:00Z"))], billingAnchor: "2026-10-12")
         ]
         let dir = CommandLine.arguments[1]
+        var prior = rows[1]
+        prior.failure = .usageUnavailable
+        let unknown = AccountRow(id: "claude-2", name: "Claude 2", kind: .claude, usage: nil, failure: .usageUnavailable)
+        for language in [Language.en, .ru] {
+            try withLanguage(language) {
+                try render(LimitsSummary(accounts: [prior, unknown], now: now, size: .panel, onFix: { _ in })
+                    .padding(18).frame(width: 380), dir + "/quota-status-\(language.rawValue).png")
+            }
+        }
+        if CommandLine.arguments.contains("--quota-status") { return }
         try render(LimitsSummary(accounts: rows, now: now, size: .medium).padding(12).frame(width: 344, height: 164), dir + "/medium.png")
         try render(LimitsSummary(accounts: rows, now: now, size: .large).padding(18).frame(width: 338, height: 354), dir + "/large.png")
         try render(LimitsSummary(accounts: rows, now: now, size: .panel).padding(18).frame(width: 380), dir + "/panel.png")
@@ -65,6 +75,8 @@ import SwiftUI
         try render(PopoverContent(accounts: failing, now: now, usage: [:], prices: [:], firstScanRunning: false, lastScan: nil,
                                   history: [], codexPlan: nil, tab: .limits, animated: false, onSetUp: {}, onFix: { _ in }),
                    dir + "/popover-errors-fix.png")
+        try render(PopoverContent(accounts: failing, now: now, usage: [:], prices: [:], firstScanRunning: false, lastScan: nil,
+                                  history: [], codexPlan: nil, tab: .analytics, animated: false), dir + "/popover-analytics-errors.png")
         try render(LimitsSummary(accounts: [], now: now, size: .panel, onSetUp: {}).padding(18).frame(width: 380), dir + "/panel-empty-setup.png")
 
         // Popover fixtures: 30 days of token usage, a week of limit history, a Codex plan.
@@ -95,7 +107,7 @@ import SwiftUI
             history.append(HistorySample(t: t, id: "claude-1", s: nil, w: step < 30 ? 40 - h : max(1, 100 - (h - 30) * 0.9), m: [:]))
         }
         history.append(HistorySample(t: now.addingTimeInterval(-600), id: "claude-2", s: nil, w: 86, m: [:]))
-        // Built-in prices with three models removed, so the footnote lists unpriced models ("…and 1 more").
+        // Built-in prices with three models removed: two have no price then, Fable 5.2 is counted as 5.1.
         var partial = builtInPrices
         for key in ["claude-haiku-5-5", "claude-fable-5-2", "gpt-6.1-sol"] { partial[key] = nil }
         func popover(_ tab: PopoverTab, _ period: UsagePeriod = .week, prices: [String: ModelPrice] = builtInPrices, plan: String = "Plus") -> some View {
